@@ -55,6 +55,8 @@ filegroup {
         "gl/ImageManager.cpp",
         "gl/Program.cpp",
         "gl/ProgramCache.cpp",
+        "gl/filters/GenericProgram.cpp",
+        "gl/filters/BlurFilter.cpp",
     ],
 }
 

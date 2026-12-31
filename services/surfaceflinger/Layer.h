@@ -21,6 +21,7 @@
 #include <gui/BufferQueue.h>
 #include <gui/ISurfaceComposerClient.h>
 #include <gui/LayerState.h>
+#include <ui/BlurRegion.h>
 #include <input/InputWindow.h>
 #include <layerproto/LayerProtoHeader.h>
 #include <math/vec4.h>
@@ -180,6 +181,8 @@ public:
 
         half4 color;
         float cornerRadius;
+        int backgroundBlurRadius;
+        std::vector<BlurRegion> blurRegions;
 
         bool inputInfoChanged;
         InputWindowInfo inputInfo;
@@ -286,6 +289,11 @@ public:
     // The shape of the rounded corner rectangle is specified by the crop rectangle of the layer
     // from which we inferred the rounded corner radius.
     virtual bool setCornerRadius(float cornerRadius);
+    virtual bool setBackgroundBlurRadius(int backgroundBlurRadius);
+    virtual bool setBlurRegions(const std::vector<BlurRegion>& effectRegions);
+    int getBackgroundBlurRadius() const;
+    const std::vector<BlurRegion>& getBlurRegions() const;
+    bool hasBlur() const;
     virtual bool setTransparentRegionHint(const Region& transparent);
     virtual bool setFlags(uint8_t flags, uint8_t mask);
     virtual bool setLayerStack(uint32_t layerStack);

@@ -61,7 +61,7 @@ bool ColorLayer::prepareClientLayer(const RenderArea& renderArea, const Region& 
 }
 
 bool ColorLayer::isVisible() const {
-    return !isHiddenByPolicy() && getAlpha() > 0.0f;
+    return !isHiddenByPolicy() && (getAlpha() > 0.0f || hasBlur());
 }
 
 bool ColorLayer::setColor(const half3& color) {

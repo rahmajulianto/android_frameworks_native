@@ -107,6 +107,7 @@ Layer::Layer(const LayerCreationArgs& args)
     mCurrentState.hdrMetadata.validTypes = 0;
     mCurrentState.surfaceDamageRegion.clear();
     mCurrentState.cornerRadius = 0.0f;
+    mCurrentState.backgroundBlurRadius = 0;
     mCurrentState.api = -1;
     mCurrentState.hasColorTransform = false;
     mCurrentState.colorSpaceAgnostic = false;
@@ -560,6 +561,8 @@ bool Layer::prepareClientLayer(const RenderArea& /*renderArea*/, const Region& /
 
     layer.alpha = alpha;
     layer.sourceDataspace = mCurrentDataSpace;
+    layer.backgroundBlurRadius = getBackgroundBlurRadius();
+    layer.blurRegions = getBlurRegions();
     return true;
 }
 
@@ -1111,6 +1114,39 @@ bool Layer::setCornerRadius(float cornerRadius) {
     mCurrentState.modified = true;
     setTransactionFlags(eTransactionNeeded);
     return true;
+}
+
+bool Layer::setBackgroundBlurRadius(int backgroundBlurRadius) {
+    const int clamped = backgroundBlurRadius < 0 ? 0 : backgroundBlurRadius;
+    if (mCurrentState.backgroundBlurRadius == clamped) return false;
+
+    mCurrentState.sequence++;
+    mCurrentState.backgroundBlurRadius = clamped;
+    mCurrentState.modified = true;
+    setTransactionFlags(eTransactionNeeded);
+    return true;
+}
+
+bool Layer::setBlurRegions(const std::vector<BlurRegion>& effectRegions) {
+    if (mCurrentState.blurRegions == effectRegions) return false;
+
+    mCurrentState.sequence++;
+    mCurrentState.blurRegions = effectRegions;
+    mCurrentState.modified = true;
+    setTransactionFlags(eTransactionNeeded);
+    return true;
+}
+
+int Layer::getBackgroundBlurRadius() const {
+    return mDrawingState.backgroundBlurRadius;
+}
+
+const std::vector<BlurRegion>& Layer::getBlurRegions() const {
+    return mDrawingState.blurRegions;
+}
+
+bool Layer::hasBlur() const {
+    return mDrawingState.backgroundBlurRadius > 0 || !mDrawingState.blurRegions.empty();
 }
 
 bool Layer::setMatrix(const layer_state_t::matrix22_t& matrix,

@@ -94,6 +94,25 @@ status_t layer_state_t::write(Parcel& output) const
     output.writeFloat(bgColorAlpha);
     output.writeUint32(static_cast<uint32_t>(bgColorDataspace));
     output.writeBool(colorSpaceAgnostic);
+    if (what & eBackgroundBlurRadiusChanged) {
+        output.writeUint32(backgroundBlurRadius);
+    }
+    if (what & eBlurRegionsChanged) {
+        const uint32_t numRegions = static_cast<uint32_t>(blurRegions.size());
+        output.writeUint32(numRegions);
+        for (const auto& r : blurRegions) {
+            output.writeUint32(r.blurRadius);
+            output.writeFloat(r.cornerRadiusTL);
+            output.writeFloat(r.cornerRadiusTR);
+            output.writeFloat(r.cornerRadiusBL);
+            output.writeFloat(r.cornerRadiusBR);
+            output.writeFloat(r.alpha);
+            output.writeInt32(r.left);
+            output.writeInt32(r.top);
+            output.writeInt32(r.right);
+            output.writeInt32(r.bottom);
+        }
+    }
 
     return NO_ERROR;
 }
@@ -164,6 +183,31 @@ status_t layer_state_t::read(const Parcel& input)
     bgColorAlpha = input.readFloat();
     bgColorDataspace = static_cast<ui::Dataspace>(input.readUint32());
     colorSpaceAgnostic = input.readBool();
+    if (what & eBackgroundBlurRadiusChanged) {
+        backgroundBlurRadius = input.readUint32();
+    }
+    if (what & eBlurRegionsChanged) {
+        uint32_t numRegions = input.readUint32();
+        if (numRegions > 64) {
+            return BAD_VALUE;
+        }
+        blurRegions.clear();
+        blurRegions.reserve(numRegions);
+        for (uint32_t i = 0; i < numRegions; i++) {
+            BlurRegion r;
+            r.blurRadius = input.readUint32();
+            r.cornerRadiusTL = input.readFloat();
+            r.cornerRadiusTR = input.readFloat();
+            r.cornerRadiusBL = input.readFloat();
+            r.cornerRadiusBR = input.readFloat();
+            r.alpha = input.readFloat();
+            r.left = input.readInt32();
+            r.top = input.readInt32();
+            r.right = input.readInt32();
+            r.bottom = input.readInt32();
+            blurRegions.push_back(r);
+        }
+    }
 
     return NO_ERROR;
 }
@@ -409,6 +453,14 @@ void layer_state_t::merge(const layer_state_t& other) {
     if (other.what & eMetadataChanged) {
         what |= eMetadataChanged;
         metadata.merge(other.metadata);
+    }
+    if (other.what & eBackgroundBlurRadiusChanged) {
+        what |= eBackgroundBlurRadiusChanged;
+        backgroundBlurRadius = other.backgroundBlurRadius;
+    }
+    if (other.what & eBlurRegionsChanged) {
+        what |= eBlurRegionsChanged;
+        blurRegions = other.blurRegions;
     }
     if ((other.what & what) != other.what) {
         ALOGE("Unmerged SurfaceComposer Transaction properties. LayerState::merge needs updating? "

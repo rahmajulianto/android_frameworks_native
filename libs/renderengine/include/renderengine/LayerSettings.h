@@ -23,6 +23,8 @@
 #include <ui/FloatRect.h>
 #include <ui/GraphicBuffer.h>
 #include <ui/GraphicTypes.h>
+#include <vector>
+#include <ui/BlurRegion.h>
 #include <ui/Rect.h>
 #include <ui/Region.h>
 #include <ui/Transform.h>
@@ -116,6 +118,12 @@ struct LayerSettings {
 
     // True if blending will be forced to be disabled.
     bool disableBlending = false;
+
+    // Native cross-window background blur radius in pixels (backported from AOSP 11-17).
+    int backgroundBlurRadius = 0;
+
+    // Optional list of rounded-rectangle blur regions in layer coordinate space.
+    std::vector<BlurRegion> blurRegions;
 };
 
 } // namespace renderengine

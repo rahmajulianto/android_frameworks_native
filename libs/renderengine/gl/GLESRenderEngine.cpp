@@ -48,6 +48,7 @@
 #include "GLImage.h"
 #include "Program.h"
 #include "ProgramCache.h"
+#include "filters/BlurFilter.h"
 
 extern "C" EGLAPI const char* eglQueryStringImplementationANDROID(EGLDisplay dpy, EGLint name);
 
@@ -426,12 +427,19 @@ GLESRenderEngine::GLESRenderEngine(uint32_t featureFlags, EGLDisplay display, EG
     mImageManager = std::make_unique<ImageManager>(this);
     mImageManager->initThread();
     mDrawingBuffer = createFramebuffer();
+    if (featureFlags & ENABLE_BACKGROUND_BLUR) {
+        auto filter = std::make_unique<BlurFilter>();
+        if (filter->isReady()) {
+            mBlurFilter = std::move(filter);
+        }
+    }
 }
 
 GLESRenderEngine::~GLESRenderEngine() {
     // Destroy the image manager first.
     mImageManager = nullptr;
     std::lock_guard<std::mutex> lock(mRenderingMutex);
+    mBlurFilter = nullptr;
     unbindFrameBuffer(mDrawingBuffer.get());
     mDrawingBuffer = nullptr;
     while (!mFramebufferImageCache.empty()) {
@@ -883,6 +891,10 @@ bool GLESRenderEngine::supportsProtectedContent() const {
     return mProtectedEGLContext != EGL_NO_CONTEXT;
 }
 
+bool GLESRenderEngine::supportsBackgroundBlur() const {
+    return mBlurFilter != nullptr && mBlurFilter->isReady() && mBlurFilter->isRuntimeEnabled();
+}
+
 bool GLESRenderEngine::useProtectedContext(bool useProtectedContext) {
     if (useProtectedContext == mInProtectedContext) {
         return true;
@@ -966,27 +978,114 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
         return fbo.getStatus();
     }
 
-    // clear the entire buffer, sometimes when we reuse buffers we'd persist
-    // ghost images otherwise.
-    // we also require a full transparent framebuffer for overlays. This is
-    // probably not quite efficient on all GPUs, since we could filter out
-    // opaque layers.
-    clearWithColor(0.0, 0.0, 0.0, 0.0);
+    // Determine whether any layer in this frame requests native cross-window blur.
+    // Never blur inside a protected EGL context (DRM/secure content guarantee).
+    GLint outputFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &outputFbo);
+
+    int lastBlurLayerIdx = -1;
+    int blurLayerCount = 0;
+    uint32_t maxBlurRadius = 0;
+    const bool allowBlur = !mInProtectedContext && supportsBackgroundBlur();
+    if (allowBlur) {
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const auto& l = layers[i];
+            uint32_t layerRadius = l.backgroundBlurRadius > 0
+                    ? static_cast<uint32_t>(l.backgroundBlurRadius)
+                    : 0;
+            for (const auto& r : l.blurRegions) {
+                if (r.alpha > 0.0f && r.blurRadius > layerRadius) {
+                    layerRadius = r.blurRadius;
+                }
+            }
+            if (layerRadius > 0) {
+                lastBlurLayerIdx = static_cast<int>(i);
+                blurLayerCount++;
+                if (layerRadius > maxBlurRadius) {
+                    maxBlurRadius = layerRadius;
+                }
+            }
+        }
+    }
+
+    bool directQuarterBlur = false;
+    if (blurLayerCount == 1 && lastBlurLayerIdx >= 0 && maxBlurRadius > 0) {
+        const auto& bl = layers[static_cast<size_t>(lastBlurLayerIdx)];
+        if (bl.backgroundBlurRadius > 0 && bl.blurRegions.empty() &&
+            bl.geometry.roundedCornersRadius <= 0.0f && bl.alpha >= 0.995f) {
+            const mat4 m = display.globalTransform * bl.geometry.positionTransform;
+            const FloatRect& b = bl.geometry.boundaries;
+            const vec4 p0 = m * vec4(b.left, b.top, 0.0f, 1.0f);
+            const vec4 p1 = m * vec4(b.right, b.bottom, 0.0f, 1.0f);
+            const float minX = std::min(p0.x, p1.x);
+            const float minY = std::min(p0.y, p1.y);
+            const float maxX = std::max(p0.x, p1.x);
+            const float maxY = std::max(p0.y, p1.y);
+            const float dispW = static_cast<float>(display.physicalDisplay.getWidth());
+            const float dispH = static_cast<float>(display.physicalDisplay.getHeight());
+            if (minX <= 1.0f && minY <= 1.0f && maxX >= dispW - 1.0f && maxY >= dispH - 1.0f) {
+                directQuarterBlur = true;
+            }
+        }
+    }
+
+    bool blurCaptureActive = false;
+    if (lastBlurLayerIdx >= 0 && maxBlurRadius > 0) {
+        if (mBlurFilter->setAsDrawTarget(display, maxBlurRadius, directQuarterBlur) == NO_ERROR) {
+            blurCaptureActive = true;
+        }
+    }
+
+    if (!blurCaptureActive) {
+        clearWithColor(0.0, 0.0, 0.0, 0.0);
+    }
 
     setViewportAndProjection(display.physicalDisplay, display.clip);
+    if (blurCaptureActive && mBlurFilter->isDirectQuarterCapture()) {
+        glViewport(0, 0, static_cast<GLsizei>(mBlurFilter->getCaptureWidth()),
+                   static_cast<GLsizei>(mBlurFilter->getCaptureHeight()));
+    }
 
     setOutputDataSpace(display.outputDataspace);
     setDisplayMaxLuminance(display.maxLuminance);
 
     mat4 projectionMatrix = mState.projectionMatrix * display.globalTransform;
     mState.projectionMatrix = projectionMatrix;
-    if (!display.clearRegion.isEmpty()) {
+    if (!display.clearRegion.isEmpty() && !(blurCaptureActive && mBlurFilter->isDirectQuarterCapture())) {
         glDisable(GL_BLEND);
         fillRegionWithColor(display.clearRegion, 0.0, 0.0, 0.0, 1.0);
     }
 
     Mesh mesh(Mesh::TRIANGLE_FAN, 4, 2, 2);
-    for (auto layer : layers) {
+    for (size_t layerIdx = 0; layerIdx < layers.size(); ++layerIdx) {
+        const auto& layer = layers[layerIdx];
+
+        if (blurCaptureActive) {
+            uint32_t layerBlurRadius = layer.backgroundBlurRadius > 0
+                    ? static_cast<uint32_t>(layer.backgroundBlurRadius)
+                    : 0;
+            for (const auto& r : layer.blurRegions) {
+                if (r.alpha > 0.0f && r.blurRadius > layerBlurRadius) {
+                    layerBlurRadius = r.blurRadius;
+                }
+            }
+            if (layerBlurRadius > 0) {
+                mBlurFilter->prepare();
+                const bool isLastBlur = (static_cast<int>(layerIdx) == lastBlurLayerIdx);
+                const GLuint compositeTarget = static_cast<GLuint>(outputFbo);
+                mBlurFilter->render(compositeTarget, display, layer);
+                if (isLastBlur) {
+                    blurCaptureActive = false;
+                } else {
+                    // Preserve composited output for any higher blur layer by keeping outputFbo
+                    blurCaptureActive = false;
+                }
+                // Restore GLESRenderEngine viewport & projection state cleanly
+                glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(outputFbo));
+                setViewportAndProjection(display.physicalDisplay, display.clip);
+                mState.projectionMatrix = projectionMatrix;
+            }
+        }
         mState.projectionMatrix = projectionMatrix * layer.geometry.positionTransform;
 
         const FloatRect bounds = layer.geometry.boundaries;
@@ -1043,7 +1142,8 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
         // We only want to do a special handling for rounded corners when having rounded corners
         // is the only reason it needs to turn on blending, otherwise, we handle it like the
         // usual way since it needs to turn on blending anyway.
-        if (layer.geometry.roundedCornersRadius > 0.0 && color.a >= 1.0f && isOpaque) {
+        if (layer.geometry.roundedCornersRadius > 0.0 && color.a >= 1.0f && isOpaque &&
+            !(blurCaptureActive && mBlurFilter->isDirectQuarterCapture())) {
             handleRoundedCorners(display, layer, mesh);
         } else {
             drawMesh(mesh);
@@ -1055,6 +1155,14 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
             setSourceY410BT2020(false);
             disableTexturing();
         }
+    }
+
+    if (blurCaptureActive) {
+        mBlurFilter->blitBackdropTo(static_cast<GLuint>(outputFbo),
+                                    static_cast<uint32_t>(display.physicalDisplay.getWidth()),
+                                    static_cast<uint32_t>(display.physicalDisplay.getHeight()));
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(outputFbo));
+        blurCaptureActive = false;
     }
 
     if (drawFence != nullptr) {
@@ -1207,6 +1315,7 @@ void GLESRenderEngine::drawMesh(const Mesh& mesh) {
                               mesh.getByteStride(), mesh.getTexCoords());
     }
 
+    glEnableVertexAttribArray(Program::position);
     glVertexAttribPointer(Program::position, mesh.getVertexSize(), GL_FLOAT, GL_FALSE,
                           mesh.getByteStride(), mesh.getPositions());
 
@@ -1362,6 +1471,11 @@ void GLESRenderEngine::dump(std::string& result) {
     StringAppendF(&result, "%s\n", extensions.getExtensions());
     StringAppendF(&result, "RenderEngine supports protected context: %d\n",
                   supportsProtectedContent());
+    StringAppendF(&result, "RenderEngine supports background blur: %d\n",
+                  supportsBackgroundBlur());
+    if (mBlurFilter != nullptr) {
+        mBlurFilter->dump(result);
+    }
     StringAppendF(&result, "RenderEngine is in protected context: %d\n", mInProtectedContext);
     StringAppendF(&result, "RenderEngine program cache size for unprotected context: %zu\n",
                   cache.getSize(mEGLContext));

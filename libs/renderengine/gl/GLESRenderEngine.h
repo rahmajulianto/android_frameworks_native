@@ -45,6 +45,7 @@ class Texture;
 
 namespace gl {
 
+class BlurFilter;
 class GLImage;
 
 class GLESRenderEngine : public impl::RenderEngine {
@@ -84,6 +85,7 @@ public:
     bool isProtected() const override { return mInProtectedContext; }
     bool supportsProtectedContent() const override;
     bool useProtectedContext(bool useProtectedContext) override;
+    bool supportsBackgroundBlur() const override;
     status_t drawLayers(const DisplaySettings& display, const std::vector<LayerSettings>& layers,
                         ANativeWindowBuffer* buffer, const bool useFramebufferCache,
                         base::unique_fd&& bufferFence, base::unique_fd* drawFence) override;
@@ -236,6 +238,7 @@ private:
     std::mutex mRenderingMutex;
 
     std::unique_ptr<Framebuffer> mDrawingBuffer;
+    std::unique_ptr<BlurFilter> mBlurFilter;
 
     class FlushTracer {
     public:

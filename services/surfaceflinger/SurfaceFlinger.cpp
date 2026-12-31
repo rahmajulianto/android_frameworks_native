@@ -637,6 +637,9 @@ void SurfaceFlinger::init() {
     renderEngineFeature |=
             (enable_protected_contents(false) ? renderengine::RenderEngine::ENABLE_PROTECTED_CONTEXT
                                               : 0);
+    if (property_get_bool("ro.surface_flinger.supports_background_blur", false)) {
+        renderEngineFeature |= renderengine::RenderEngine::ENABLE_BACKGROUND_BLUR;
+    }
 
     // TODO(b/77156734): We need to stop casting and use HAL types when possible.
     // Sending maxFrameBufferAcquiredBuffers as the cache size is tightly tuned to single-display.
@@ -1866,6 +1869,34 @@ void SurfaceFlinger::calculateWorkingSet() {
                 targetDataspace = Dataspace::UNKNOWN;
             } else if (mColorSpaceAgnosticDataspace != Dataspace::UNKNOWN) {
                 targetDataspace = mColorSpaceAgnosticDataspace;
+            }
+        }
+
+        // Selective GPU client composition for cross-window background blur:
+        // Only forces CLIENT composition on blur layers and underlying layers
+        // intersecting their visible region; never forces protected/DRM layers.
+        if (getRenderEngine().supportsBackgroundBlur()) {
+            const auto& visibleLayers = displayDevice->getVisibleLayersSortedByZ();
+            bool hasProtectedContent = false;
+            for (const auto& l : visibleLayers) {
+                if (l->isProtected()) {
+                    hasProtectedContent = true;
+                    break;
+                }
+            }
+            if (!hasProtectedContent) {
+                Region blurBelowRegion;
+                for (ssize_t idx = static_cast<ssize_t>(visibleLayers.size()) - 1; idx >= 0; --idx) {
+                    const auto& l = visibleLayers[idx];
+                    if (!blurBelowRegion.isEmpty() &&
+                        !l->visibleRegion.intersect(blurBelowRegion).isEmpty()) {
+                        l->forceClientComposition(displayDevice);
+                    }
+                    if (l->hasBlur()) {
+                        l->forceClientComposition(displayDevice);
+                        blurBelowRegion.orSelf(l->visibleRegion);
+                    }
+                }
             }
         }
 
@@ -4100,6 +4131,28 @@ uint32_t SurfaceFlinger::setClientStateLocked(
     if (what & layer_state_t::eCornerRadiusChanged) {
         if (layer->setCornerRadius(s.cornerRadius))
             flags |= eTraversalNeeded;
+    }
+    if (what & layer_state_t::eBackgroundBlurRadiusChanged) {
+        const bool hadBlur = layer->hasBlur();
+        if (layer->setBackgroundBlurRadius(s.backgroundBlurRadius)) {
+            flags |= eTraversalNeeded;
+            const bool nowHasBlur = (s.backgroundBlurRadius > 0) || !layer->getBlurRegions().empty();
+            if (hadBlur != nowHasBlur) {
+                mGeometryInvalid = true;
+                mVisibleRegionsDirty = true;
+            }
+        }
+    }
+    if (what & layer_state_t::eBlurRegionsChanged) {
+        const bool hadBlur = layer->hasBlur();
+        if (layer->setBlurRegions(s.blurRegions)) {
+            flags |= eTraversalNeeded;
+            const bool nowHasBlur = (layer->getBackgroundBlurRadius() > 0) || !s.blurRegions.empty();
+            if (hadBlur != nowHasBlur) {
+                mGeometryInvalid = true;
+                mVisibleRegionsDirty = true;
+            }
+        }
     }
     if (what & layer_state_t::eLayerStackChanged) {
         ssize_t idx = mCurrentState.layersSortedByZ.indexOf(layer);

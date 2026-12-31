@@ -66,6 +66,9 @@ public:
 
         // Create a protected context when if possible
         ENABLE_PROTECTED_CONTEXT = 1 << 2,
+
+        // Enable real-time GPU background blur filter pipeline.
+        ENABLE_BACKGROUND_BLUR = 1 << 3,
     };
 
     static std::unique_ptr<impl::RenderEngine> create(int hwcFormat, uint32_t featureFlags,
@@ -181,6 +184,7 @@ public:
     virtual bool isProtected() const = 0;
     virtual bool supportsProtectedContent() const = 0;
     virtual bool useProtectedContext(bool useProtectedContext) = 0;
+    virtual bool supportsBackgroundBlur() const { return false; }
 
     // Renders layers for a particular display via GPU composition. This method
     // should be called for every display that needs to be rendered via the GPU.

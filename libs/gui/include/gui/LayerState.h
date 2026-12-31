@@ -31,6 +31,8 @@
 
 #include <gui/LayerMetadata.h>
 #include <math/vec3.h>
+#include <vector>
+#include <ui/BlurRegion.h>
 #include <ui/GraphicTypes.h>
 #include <ui/Rect.h>
 #include <ui/Region.h>
@@ -97,6 +99,8 @@ struct layer_state_t {
         eBackgroundColorChanged = 0x4'00000000,
         eMetadataChanged = 0x8'00000000,
         eColorSpaceAgnosticChanged = 0x10'00000000,
+        eBackgroundBlurRadiusChanged = 0x20'00000000,
+        eBlurRegionsChanged = 0x40'00000000,
     };
 
     layer_state_t()
@@ -126,7 +130,8 @@ struct layer_state_t {
             hasListenerCallbacks(false),
             bgColorAlpha(0),
             bgColorDataspace(ui::Dataspace::UNKNOWN),
-            colorSpaceAgnostic(false) {
+            colorSpaceAgnostic(false),
+            backgroundBlurRadius(0) {
         matrix.dsdx = matrix.dtdy = 1.0f;
         matrix.dsdy = matrix.dtdx = 0.0f;
         hdrMetadata.validTypes = 0;
@@ -203,6 +208,10 @@ struct layer_state_t {
     // A color space agnostic layer means the color of this layer can be
     // interpreted in any color space.
     bool colorSpaceAgnostic;
+
+    // Backported Android 11-17 cross-window background blur radius and regions.
+    uint32_t backgroundBlurRadius;
+    std::vector<BlurRegion> blurRegions;
 };
 
 struct ComposerState {

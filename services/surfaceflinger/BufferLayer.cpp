@@ -86,6 +86,9 @@ void BufferLayer::useEmptyDamage() {
 }
 
 bool BufferLayer::isOpaque(const Layer::State& s) const {
+    if (s.backgroundBlurRadius > 0 || !s.blurRegions.empty()) {
+        return false;
+    }
     // if we don't have a buffer or sidebandStream yet, we're translucent regardless of the
     // layer's opaque flag.
     if ((mSidebandStream == nullptr) && (mActiveBuffer == nullptr)) {
