@@ -891,6 +891,69 @@ bool GLESRenderEngine::supportsProtectedContent() const {
     return mProtectedEGLContext != EGL_NO_CONTEXT;
 }
 
+// Long enough for the slowest panel animation frame, too short for a buffer to come round again.
+static constexpr nsecs_t kBackdropMaxAge = 100000000LL;
+
+bool GLESRenderEngine::isBackdropUnchanged(const DisplaySettings& display,
+                                           const std::vector<LayerSettings>& layers, size_t count,
+                                           uint32_t radius, bool quarter) const {
+    const BackdropKey& k = mBackdropKey;
+    if (k.usedAt == 0 || systemTime() - k.usedAt > kBackdropMaxAge || k.radius != radius ||
+        k.quarter != quarter || k.layers.size() != count) {
+        return false;
+    }
+    const DisplaySettings& d = k.display;
+    if (d.physicalDisplay != display.physicalDisplay || d.clip != display.clip ||
+        d.globalTransform != display.globalTransform || d.maxLuminance != display.maxLuminance ||
+        d.outputDataspace != display.outputDataspace ||
+        d.colorTransform != display.colorTransform || d.orientation != display.orientation ||
+        !d.clearRegion.subtract(display.clearRegion).isEmpty() ||
+        !display.clearRegion.subtract(d.clearRegion).isEmpty()) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const LayerSettings& a = k.layers[i];
+        const LayerSettings& b = layers[i];
+        const Buffer& ab = a.source.buffer;
+        const Buffer& bb = b.source.buffer;
+        const uint64_t id = bb.buffer != nullptr ? bb.buffer->getId() : 0;
+        if (k.bufferIds[i] != id || ab.fence != bb.fence || ab.textureName != bb.textureName ||
+            ab.textureTransform != bb.textureTransform ||
+            ab.useTextureFiltering != bb.useTextureFiltering ||
+            ab.usePremultipliedAlpha != bb.usePremultipliedAlpha ||
+            ab.isOpaque != bb.isOpaque || ab.isY410BT2020 != bb.isY410BT2020 ||
+            !(a.geometry.boundaries == b.geometry.boundaries) ||
+            a.geometry.positionTransform != b.geometry.positionTransform ||
+            a.geometry.roundedCornersRadius != b.geometry.roundedCornersRadius ||
+            !(a.geometry.roundedCornersCrop == b.geometry.roundedCornersCrop) ||
+            a.source.solidColor.r != b.source.solidColor.r ||
+            a.source.solidColor.g != b.source.solidColor.g ||
+            a.source.solidColor.b != b.source.solidColor.b || a.alpha != b.alpha ||
+            a.sourceDataspace != b.sourceDataspace || a.colorTransform != b.colorTransform ||
+            a.disableBlending != b.disableBlending) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void GLESRenderEngine::rememberBackdrop(const DisplaySettings& display,
+                                        const std::vector<LayerSettings>& layers, size_t count,
+                                        uint32_t radius, bool quarter) {
+    BackdropKey& k = mBackdropKey;
+    k.layers.assign(layers.begin(), layers.begin() + static_cast<std::ptrdiff_t>(count));
+    k.bufferIds.clear();
+    for (LayerSettings& l : k.layers) {
+        const sp<GraphicBuffer>& buffer = l.source.buffer.buffer;
+        k.bufferIds.push_back(buffer != nullptr ? buffer->getId() : 0);
+        l.source.buffer.buffer = nullptr; // the id is enough, do not keep the memory alive
+    }
+    k.display = display;
+    k.radius = radius;
+    k.quarter = quarter;
+    k.usedAt = systemTime();
+}
+
 bool GLESRenderEngine::supportsBackgroundBlur() const {
     return mBlurFilter != nullptr && mBlurFilter->isReady() && mBlurFilter->isRuntimeEnabled();
 }
@@ -986,7 +1049,11 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
     int lastBlurLayerIdx = -1;
     int blurLayerCount = 0;
     uint32_t maxBlurRadius = 0;
-    const bool allowBlur = !mInProtectedContext && supportsBackgroundBlur();
+    // The navigation bar samples thin strips of the screen for their average brightness. Blur does
+    // not change that average, but it would throw away the render targets of the real display.
+    const bool sampleStrip = std::min(display.physicalDisplay.getWidth(),
+                                      display.physicalDisplay.getHeight()) < 128;
+    const bool allowBlur = !mInProtectedContext && !sampleStrip && supportsBackgroundBlur();
     if (allowBlur) {
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto& l = layers[i];
@@ -1011,7 +1078,7 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
     bool directQuarterBlur = false;
     if (blurLayerCount == 1 && lastBlurLayerIdx >= 0 && maxBlurRadius > 0) {
         const auto& bl = layers[static_cast<size_t>(lastBlurLayerIdx)];
-        if (bl.backgroundBlurRadius > 0 && bl.blurRegions.empty() &&
+        if (bl.backgroundBlurRadius > 0 &&
             bl.geometry.roundedCornersRadius <= 0.0f && bl.alpha >= 0.995f) {
             const mat4 m = display.globalTransform * bl.geometry.positionTransform;
             const FloatRect& b = bl.geometry.boundaries;
@@ -1030,9 +1097,23 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
     }
 
     bool blurCaptureActive = false;
+    bool backdropReused = false;
     if (lastBlurLayerIdx >= 0 && maxBlurRadius > 0) {
-        if (mBlurFilter->setAsDrawTarget(display, maxBlurRadius, directQuarterBlur) == NO_ERROR) {
+        const size_t below = static_cast<size_t>(lastBlurLayerIdx);
+        if (blurLayerCount == 1 &&
+            isBackdropUnchanged(display, layers, below, maxBlurRadius, directQuarterBlur)) {
             blurCaptureActive = true;
+            backdropReused = true;
+            mBackdropKey.usedAt = systemTime();
+        } else if (mBlurFilter->setAsDrawTarget(display, maxBlurRadius, directQuarterBlur) == NO_ERROR) {
+            blurCaptureActive = true;
+            if (blurLayerCount == 1) {
+                rememberBackdrop(display, layers, below, maxBlurRadius, directQuarterBlur);
+            } else {
+                mBackdropKey.usedAt = 0;
+            }
+        } else {
+            mBackdropKey.usedAt = 0;
         }
     }
 
@@ -1051,13 +1132,14 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
 
     mat4 projectionMatrix = mState.projectionMatrix * display.globalTransform;
     mState.projectionMatrix = projectionMatrix;
-    if (!display.clearRegion.isEmpty() && !(blurCaptureActive && mBlurFilter->isDirectQuarterCapture())) {
+    if (!display.clearRegion.isEmpty() && !backdropReused && !(blurCaptureActive && mBlurFilter->isDirectQuarterCapture())) {
         glDisable(GL_BLEND);
         fillRegionWithColor(display.clearRegion, 0.0, 0.0, 0.0, 1.0);
     }
 
     Mesh mesh(Mesh::TRIANGLE_FAN, 4, 2, 2);
-    for (size_t layerIdx = 0; layerIdx < layers.size(); ++layerIdx) {
+    for (size_t layerIdx = backdropReused ? static_cast<size_t>(lastBlurLayerIdx) : 0;
+         layerIdx < layers.size(); ++layerIdx) {
         const auto& layer = layers[layerIdx];
 
         if (blurCaptureActive) {
@@ -1070,18 +1152,12 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
                 }
             }
             if (layerBlurRadius > 0) {
-                mBlurFilter->prepare();
-                const bool isLastBlur = (static_cast<int>(layerIdx) == lastBlurLayerIdx);
-                const GLuint compositeTarget = static_cast<GLuint>(outputFbo);
-                mBlurFilter->render(compositeTarget, display, layer);
-                if (isLastBlur) {
-                    blurCaptureActive = false;
-                } else {
-                    // Preserve composited output for any higher blur layer by keeping outputFbo
-                    blurCaptureActive = false;
-                }
-                // Restore GLESRenderEngine viewport & projection state cleanly
-                glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(outputFbo));
+                if (!backdropReused) mBlurFilter->prepare(layerBlurRadius);
+                const bool last = static_cast<int>(layerIdx) == lastBlurLayerIdx;
+                mBlurFilter->render(static_cast<GLuint>(outputFbo), display, layer, last);
+                // Earlier blur layers composite into the capture FBO. Keep drawing
+                // there until the highest layer has sampled its own backdrop.
+                blurCaptureActive = !last;
                 setViewportAndProjection(display.physicalDisplay, display.clip);
                 mState.projectionMatrix = projectionMatrix;
             }

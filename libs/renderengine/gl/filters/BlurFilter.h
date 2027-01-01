@@ -64,10 +64,11 @@ public:
 
     bool isDirectQuarterCapture() const { return mDirectQuarterCapture; }
 
-    status_t prepare();
+    status_t prepare(uint32_t radius);
     status_t render(GLuint targetFbo, const DisplaySettings& display,
-                    const LayerSettings& layer);
-    void blitBackdropTo(GLuint targetFbo, uint32_t width, uint32_t height);
+                    const LayerSettings& layer, bool last);
+    void blitBackdropTo(GLuint targetFbo, uint32_t width, uint32_t height,
+                        const FloatRect* covered = nullptr);
     void dump(std::string& result) const;
 
 private:
@@ -92,9 +93,14 @@ private:
     void destroyAllRenderTargets();
     void refreshRuntimeConfigIfNeeded();
     void drawFullscreenQuad(GLint posLoc, GLint uvLoc) const;
+    // Part of a glass region where the lens has no effect, empty when there is none.
+    FloatRect flatInterior(const FloatRect& rectPx, const float radiiPx[4]) const;
+    void drawScissored(float l, float t, float r, float b, GLint posLoc, GLint uvLoc) const;
+    void compositeRegion(const FloatRect& rectPx, const float radiiPx[4], float blurAlpha,
+                         float radiusNorm);
     void compositeSingleRect(const FloatRect& rectPx, const float radiiPx[4],
                              float blurAlpha, float radiusNorm,
-                             bool drawSharpOutside);
+                             bool drawSharpOutside, const FloatRect* hole);
 
     bool mInitialized = false;
     bool mDirectQuarterCapture = false;
@@ -114,16 +120,18 @@ private:
     GenericProgram mDownsample5Program;
     GenericProgram mHeptagonUpProgram;
     GenericProgram mFastCompositeProgram;
+    GenericProgram mInteriorProgram;
     GenericProgram mCompositeProgram;
     GenericProgram mBlitProgram;
 
     GLint mDs4PosLoc = -1, mDs4UvLoc = -1, mDs4TexLoc = -1, mDs4TexelLoc = -1;
     GLint mDs5PosLoc = -1, mDs5UvLoc = -1, mDs5TexLoc = -1, mDs5TexelLoc = -1;
     GLint mHepPosLoc = -1, mHepUvLoc = -1, mHepTexLoc = -1, mHepTexelLoc = -1, mHepOffsetLoc = -1;
+    GLint mInPosLoc = -1, mInUvLoc = -1, mInTexLoc = -1, mInTopLoc = -1, mInParamLoc = -1;
     GLint mFastPosLoc = -1, mFastUvLoc = -1, mFastBlurTexLoc = -1, mFastSatLoc = -1;
     GLint mCmpPosLoc = -1, mCmpUvLoc = -1, mCmpMixTexLoc = -1, mCmpBlurTexLoc = -1;
     GLint mCmpResLoc = -1, mCmpRectLoc = -1, mCmpRadiiLoc = -1;
-    GLint mCmpAlphaLoc = -1, mCmpModeLoc = -1, mCmpRefractLoc = -1, mCmpSatLoc = -1;
+    GLint mCmpAlphaLoc = -1, mCmpModeLoc = -1, mCmpRefractLoc = -1, mCmpSatLoc = -1, mCmpTileLoc = -1;
     GLint mBlitPosLoc = -1, mBlitUvLoc = -1, mBlitTexLoc = -1;
 
     RuntimeConfig mConfig;
@@ -131,6 +139,9 @@ private:
     int mActiveQuality = 1;
     float mAvgBlurTimeMs = 0.0f;
     uint64_t mBlurFrameCount = 0;
+    uint64_t mIntermediatePasses = 0;
+    uint64_t mRegionFrameCount = 0;
+    size_t mLastRegionCount = 0;
     uint64_t mDegradedFrameCount = 0;
 };
 

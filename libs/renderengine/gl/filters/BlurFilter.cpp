@@ -47,6 +47,8 @@ constexpr GLfloat kQuadInterleaved[16] = {
 
 constexpr int64_t kPropRefreshIntervalNs = 250000000LL;
 constexpr float kDegradeThresholdMs = 8.0f;
+// Restore chroma lost to downsampling, keeping the fast and region paths in sync.
+constexpr float kGlassChromaBoost = 0.34f;
 constexpr float kRecoverThresholdMs = 4.5f;
 
 const char* kQuadVertexShader = R"(
@@ -123,8 +125,31 @@ const char* kFastCompositeFragShader = R"(
     }
 )";
 
-const char* kCompositeFragShader = R"(
+// The flat middle of a glass region. Has to match kCompositeFragShader away from the edge.
+const char* kInteriorFragShader = R"(
     precision mediump float;
+    uniform sampler2D uBlurTex;
+    uniform highp vec2 uTop;
+    uniform vec2 uParam;
+    varying highp vec2 vUv;
+    void main() {
+        vec3 c = texture2D(uBlurTex, vUv).rgb;
+        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float vivid = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        float room = (1.0 - smoothstep(0.2, 0.85, vivid)) * (1.0 - smoothstep(0.75, 0.98, luma));
+        c = (1.0 - 0.12 * luma) * mix(vec3(luma), c, 1.0 + 0.45 * mix(0.3, 1.0, room));
+        if (uParam.y > 0.5) {
+            c = mix(c, vec3(1.0), 0.10 * (1.0 - smoothstep(0.35, 0.75, luma)));
+        } else {
+            float top = clamp(uTop.x - vUv.y * uTop.y, 0.0, 1.0);
+            c += vec3(0.01375 * top * top);
+        }
+        gl_FragColor = vec4(clamp(c, 0.0, 1.0) * uParam.x, uParam.x);
+    }
+)";
+
+const char* kCompositeFragShader = R"(
+    precision highp float;
     uniform sampler2D uMixTex;
     uniform sampler2D uBlurTex;
     uniform vec2 uResolution;
@@ -134,50 +159,84 @@ const char* kCompositeFragShader = R"(
     uniform float uMode;
     uniform float uRefraction;
     uniform float uSaturation;
+    uniform float uTile;
     varying vec2 vUv;
 
-    float sdRoundedBox(vec2 p, vec2 b, vec4 r) {
-        vec2 rx = (p.x > 0.0) ? vec2(r.y, r.z) : vec2(r.x, r.w);
-        float radius = (p.y > 0.0) ? rx.y : rx.x;
-        vec2 q = abs(p) - b + radius;
-        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
-    }
-
     void main() {
-        vec2 fragPx = vUv * uResolution;
-        vec2 center = 0.5 * (uRect.xy + uRect.zw);
-        vec2 halfSize = max(vec2(0.5), 0.5 * (uRect.zw - uRect.xy));
-        vec2 rel = fragPx - center;
+        vec2 halfSize = max(vec2(0.5), (uRect.zw - uRect.xy) * 0.5);
+        vec2 rel = gl_FragCoord.xy - (uRect.zw + uRect.xy) * 0.5;
+        vec2 rr = rel.x > 0.0 ? uRadii.yz : uRadii.xw;
+        float radius = clamp(rel.y > 0.0 ? rr.y : rr.x, 0.0, min(halfSize.x, halfSize.y));
+        vec2 q = abs(rel) - halfSize + radius;
+        vec2 outside = max(q, vec2(0.0));
+        float corner = length(outside);
+        float dist = corner + min(max(q.x, q.y), 0.0) - radius;
+        float effAlpha = (1.0 - smoothstep(-0.8, 0.8, dist)) * uAlpha;
+        if (uMode > 0.5 && effAlpha <= 0.002) discard;
 
-        float maxR = min(halfSize.x, halfSize.y);
-        vec4 clampedRadii = clamp(uRadii, vec4(0.0), vec4(maxR));
-        float dist = sdRoundedBox(rel, halfSize, clampedRadii);
-        float mask = clamp(1.0 - smoothstep(-0.75, 0.75, dist), 0.0, 1.0);
-        float effAlpha = mask * uAlpha;
-
-        if (uMode > 0.5 && effAlpha <= 0.002) {
-            discard;
+        vec2 offset = vec2(0.0);
+        float shine = 0.0;
+        float slope = 0.0;
+        if (uRefraction > 0.0 && effAlpha > 0.0) {
+            // Glasmio lens profile (Apache-2.0), Luma material, Kyant rounded normals.
+            float dp = clamp(min(uResolution.x, uResolution.y) / 411.0, 1.0, 4.0);
+            vec2 axis = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+            vec2 normal = sign(rel) * (corner > 0.001 ? outside / corner : axis);
+            float u = clamp(-dist / (10.0 * dp), 0.0, 1.0);
+            float bend = (1.0 - sqrt(u * (2.0 - u))) * 7.0 * dp * uRefraction;
+            offset = normal * bend / uResolution;
+            float light = dot(normal, vec2(-0.6, -0.8));
+            float spec = 0.55 * max(light, 0.0) + 0.24 * max(-light, 0.0);
+            float rim = 1.0 - smoothstep(0.35, 1.05, abs(dist / dp + 0.45));
+            float inner = 0.07 * exp(-abs(dist / dp + 2.2) / 1.4);
+            float top = clamp(1.0 - (rel.y + halfSize.y) / (1.04 * halfSize.y), 0.0, 1.0);
+            shine = 0.65 * rim * (0.06 + spec)
+                    + 0.5 * (inner * max(light, 0.0) + 0.055 * top * top);
+            if (uTile > 0.5) {
+                // Controls and cards: lens, dispersion and two-lobe light of Liquid-Glass-Android
+                // (Copyright (c) 2025-2026 pandadog, MIT), ported from AGSL to GLES 2.
+                float shortSide = min(halfSize.x, halfSize.y);
+                float bevel = min(18.0 * dp, shortSide * 0.62);
+                float t = clamp(-dist / max(bevel, 1.0), 0.0, 1.0);
+                float k = 1.0 + 4.0 * t;
+                slope = (1.0 / (k * k) - 0.04) / 0.96;
+                float refr = min(15.0 * dp, shortSide * 0.55);
+                offset = normal * (slope * refr) / uResolution;
+                float facing = dot(normal, vec2(-0.866, -0.5));
+                float lobeF = pow(max(facing, 0.0), 4.5);
+                float lobeB = pow(max(-facing, 0.0), 4.5);
+                float band = clamp(bevel * 0.3, 2.0, 6.0 * dp);
+                float glow = clamp((-dist - 1.0) * 0.5, 0.0, 1.0)
+                        * pow(clamp(1.0 - (-dist - 3.0) / band, 0.0, 1.0), 1.5);
+                float hair = clamp(1.0 - abs(dist + 1.0) * 0.5, 0.0, 1.0);
+                shine = 2.0 * (hair * (0.10 + 0.55 * (lobeF + lobeB)) + glow * 0.12 * lobeF);
+            }
         }
 
-        vec2 sampleUv = vUv;
-        float rimHighlight = 0.0;
-        if (uRefraction > 0.001 && mask > 0.001) {
-            float edgeBand = clamp(1.0 - (-dist / 14.0), 0.0, 1.0);
-            vec2 dir = normalize(rel + vec2(0.0001));
-            vec2 refractOffset = dir * (edgeBand * edgeBand * uRefraction * 4.0) / uResolution;
-            sampleUv = clamp(vUv - refractOffset, vec2(0.001), vec2(0.999));
-
-            float borderLine = (1.0 - smoothstep(0.0, 1.5, abs(dist + 0.75))) * mask;
-            float lightDir = clamp(dot(dir, vec2(-0.6, -0.8)) * 0.5 + 0.5, 0.0, 1.0);
-            rimHighlight = borderLine * (0.06 + 0.14 * lightDir) * uRefraction;
-        }
-
-        vec4 blurred = texture2D(uBlurTex, sampleUv);
-        if (uSaturation > 1.001) {
+        vec2 uv = vUv - offset;
+        vec4 blurred = texture2D(uBlurTex, uv);
+        if (uRefraction > 0.0 && uMode > 0.5) {
+            if (dot(offset, offset) > 0.0) {
+                vec2 spread = offset * (uTile > 0.5 ? 0.22 * slope : 0.30 * 0.18);
+                blurred.r = texture2D(uBlurTex, uv + spread).r;
+                blurred.b = texture2D(uBlurTex, uv - spread).b;
+            }
             float luma = dot(blurred.rgb, vec3(0.2126, 0.7152, 0.0722));
-            blurred.rgb = clamp(mix(vec3(luma), blurred.rgb, uSaturation), 0.0, 1.0);
+            float gain = 1.0 - 0.12 * luma;
+            // Vibrancy: dull colours gain the most, strong or very bright ones are protected.
+            float vivid = max(blurred.r, max(blurred.g, blurred.b))
+                    - min(blurred.r, min(blurred.g, blurred.b));
+            float room = (1.0 - smoothstep(0.2, 0.85, vivid)) * (1.0 - smoothstep(0.75, 0.98, luma));
+            blurred.rgb = gain * mix(vec3(luma), blurred.rgb, 1.0 + 0.45 * mix(0.3, 1.0, room));
+            // Adaptive tint: glass over something dark is lifted so that it stays visible.
+            if (uTile > 0.5) {
+                blurred.rgb = mix(blurred.rgb, vec3(1.0), 0.10 * (1.0 - smoothstep(0.35, 0.75, luma)));
+            }
+        } else if (uSaturation > 1.001) {
+            float luma = dot(blurred.rgb, vec3(0.2126, 0.7152, 0.0722));
+            blurred.rgb = mix(vec3(luma), blurred.rgb, uSaturation);
         }
-        blurred.rgb = clamp(blurred.rgb + vec3(rimHighlight), 0.0, 1.0);
+        blurred.rgb = clamp(blurred.rgb + vec3(0.50 * shine), 0.0, 1.0);
 
         if (uMode > 0.5) {
             gl_FragColor = vec4(blurred.rgb * effAlpha, effAlpha);
@@ -230,6 +289,7 @@ bool BlurFilter::initShaders() {
         !mDownsample5Program.compile(kQuadVertexShader, kDownsample5FragShader) ||
         !mHeptagonUpProgram.compile(kQuadVertexShader, kHeptagonUpFragShader) ||
         !mFastCompositeProgram.compile(kQuadVertexShader, kFastCompositeFragShader) ||
+        !mInteriorProgram.compile(kQuadVertexShader, kInteriorFragShader) ||
         !mCompositeProgram.compile(kQuadVertexShader, kCompositeFragShader) ||
         !mBlitProgram.compile(kQuadVertexShader, kBlitFragShader)) {
         return false;
@@ -261,6 +321,12 @@ bool BlurFilter::initShaders() {
     mFastBlurTexLoc = mFastCompositeProgram.getUniformLocation("uBlurTex");
     mFastSatLoc = mFastCompositeProgram.getUniformLocation("uSaturation");
 
+    mInPosLoc = mInteriorProgram.getAttributeLocation("aPosition");
+    mInUvLoc = mInteriorProgram.getAttributeLocation("aUv");
+    mInTexLoc = mInteriorProgram.getUniformLocation("uBlurTex");
+    mInTopLoc = mInteriorProgram.getUniformLocation("uTop");
+    mInParamLoc = mInteriorProgram.getUniformLocation("uParam");
+
     mCmpPosLoc = mCompositeProgram.getAttributeLocation("aPosition");
     mCmpUvLoc = mCompositeProgram.getAttributeLocation("aUv");
     mCmpMixTexLoc = mCompositeProgram.getUniformLocation("uMixTex");
@@ -272,6 +338,7 @@ bool BlurFilter::initShaders() {
     mCmpModeLoc = mCompositeProgram.getUniformLocation("uMode");
     mCmpRefractLoc = mCompositeProgram.getUniformLocation("uRefraction");
     mCmpSatLoc = mCompositeProgram.getUniformLocation("uSaturation");
+    mCmpTileLoc = mCompositeProgram.getUniformLocation("uTile");
 
     mBlitPosLoc = mBlitProgram.getAttributeLocation("aPosition");
     mBlitUvLoc = mBlitProgram.getAttributeLocation("aUv");
@@ -457,7 +524,8 @@ status_t BlurFilter::setAsDrawTarget(const DisplaySettings& display, uint32_t ra
     return NO_ERROR;
 }
 
-status_t BlurFilter::prepare() {
+status_t BlurFilter::prepare(uint32_t radius) {
+    mEffectiveRadius = std::min(mRequestedRadius, radius);
     ATRACE_CALL();
     if (!mInitialized || mQuarterTargetA.fbo == 0 || mEffectiveRadius == 0) {
         return NO_ERROR;
@@ -500,10 +568,13 @@ status_t BlurFilter::prepare() {
                 (1.5f / static_cast<float>(mQuarterTargetA.height)) * std::min(stepScale, 2.0f));
     drawFullscreenQuad(mDs5PosLoc, mDs5UvLoc);
 
-    if (mActiveQuality >= 2 && mEffectiveRadius > 32) {
-        glBindFramebuffer(GL_FRAMEBUFFER, mQuarterTargetB.fbo);
-        glViewport(0, 0, static_cast<GLsizei>(mQuarterTargetB.width),
-                   static_cast<GLsizei>(mQuarterTargetB.height));
+    // Keep the first, gentler blur for glass. Quarter A is no longer
+    // sampled after downsampling. Only the final, wider pass writes B.
+    if ((mActiveQuality >= 2 && mEffectiveRadius > 32) ||
+        (mActiveQuality >= 1 && mEffectiveRadius > 64)) {
+        glBindFramebuffer(GL_FRAMEBUFFER, mQuarterTargetA.fbo);
+        glViewport(0, 0, static_cast<GLsizei>(mQuarterTargetA.width),
+                   static_cast<GLsizei>(mQuarterTargetA.height));
         glClear(GL_COLOR_BUFFER_BIT);
         mHeptagonUpProgram.useProgram();
         glBindTexture(GL_TEXTURE_2D, mEighthTarget.texture);
@@ -518,11 +589,11 @@ status_t BlurFilter::prepare() {
                    static_cast<GLsizei>(mEighthTarget.height));
         glClear(GL_COLOR_BUFFER_BIT);
         mDownsample4Program.useProgram();
-        glBindTexture(GL_TEXTURE_2D, mQuarterTargetB.texture);
+        glBindTexture(GL_TEXTURE_2D, mQuarterTargetA.texture);
         glUniform1i(mDs4TexLoc, 0);
         glUniform2f(mDs4TexelLoc,
-                    (1.5f / static_cast<float>(mQuarterTargetB.width)) * stepScale,
-                    (1.5f / static_cast<float>(mQuarterTargetB.height)) * stepScale);
+                    (1.5f / static_cast<float>(mQuarterTargetA.width)) * stepScale,
+                    (1.5f / static_cast<float>(mQuarterTargetA.height)) * stepScale);
         drawFullscreenQuad(mDs4PosLoc, mDs4UvLoc);
     }
 
@@ -559,7 +630,63 @@ status_t BlurFilter::prepare() {
     return NO_ERROR;
 }
 
-void BlurFilter::blitBackdropTo(GLuint targetFbo, uint32_t width, uint32_t height) {
+FloatRect BlurFilter::flatInterior(const FloatRect& rectPx, const float radiiPx[4]) const {
+    const float w = rectPx.right - rectPx.left, h = rectPx.bottom - rectPx.top;
+    if (!mConfig.refractionEnabled || mActiveQuality < 1 || w <= 0.0f || h <= 0.0f) return FloatRect(0, 0, 0, 0);
+    const float dp = std::clamp(static_cast<float>(std::min(mDisplayWidth, mDisplayHeight)) / 411.0f,
+                                1.0f, 4.0f);
+    const float half = std::min(w, h) * 0.5f;
+    const bool tile = w < 0.97f * mDisplayWidth;
+    const float band = tile ? std::max(std::min(18.0f * dp, half * 0.62f), 10.0f * dp) : 12.0f * dp;
+    const float r = std::min(half, *std::max_element(radiiPx, radiiPx + 4));
+    // Inside this inset even the corners are deeper than the band the lens works in.
+    const float inset = std::ceil(std::max(band, r - (r - band) * 0.7071f)) + 1.0f;
+    const FloatRect in(std::max(0.0f, std::ceil(rectPx.left + inset)),
+                       std::max(0.0f, std::ceil(rectPx.top + inset)),
+                       std::min(float(mDisplayWidth), std::floor(rectPx.right - inset)),
+                       std::min(float(mDisplayHeight), std::floor(rectPx.bottom - inset)));
+    if (in.right - in.left < 16.0f || in.bottom - in.top < 16.0f) return FloatRect(0, 0, 0, 0);
+    return in;
+}
+
+void BlurFilter::drawScissored(float l, float t, float r, float b, GLint posLoc,
+                               GLint uvLoc) const {
+    l = std::max(l, 0.0f);
+    t = std::max(t, 0.0f);
+    r = std::min(r, float(mDisplayWidth));
+    b = std::min(b, float(mDisplayHeight));
+    if (!(r > l && b > t)) return;
+    glScissor(GLint(l), GLint(t), GLsizei(r - l), GLsizei(b - t));
+    drawFullscreenQuad(posLoc, uvLoc);
+}
+
+void BlurFilter::compositeRegion(const FloatRect& rectPx, const float radiiPx[4], float blurAlpha,
+                                 float radiusNorm) {
+    const FloatRect in = flatInterior(rectPx, radiiPx);
+    if (in.right <= in.left) {
+        compositeSingleRect(rectPx, radiiPx, blurAlpha, radiusNorm, false, nullptr);
+        return;
+    }
+    compositeSingleRect(rectPx, radiiPx, blurAlpha, radiusNorm, false, &in);
+
+    const float alpha = std::clamp(blurAlpha, 0.0f, 1.0f);
+    const bool opaque = alpha >= 0.996f;
+    if (opaque) glDisable(GL_BLEND);
+    mInteriorProgram.useProgram();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,
+                  mEffectiveRadius > 64 ? mQuarterTargetA.texture : mQuarterTargetB.texture);
+    glUniform1i(mInTexLoc, 0);
+    const float span = 0.52f * std::max(1.0f, rectPx.bottom - rectPx.top);
+    glUniform2f(mInTopLoc, 1.0f + rectPx.top / span, static_cast<float>(mDisplayHeight) / span);
+    glUniform2f(mInParamLoc, opaque ? 1.0f : alpha,
+                rectPx.right - rectPx.left < 0.97f * mDisplayWidth ? 1.0f : 0.0f);
+    drawScissored(in.left, in.top, in.right, in.bottom, mInPosLoc, mInUvLoc);
+    if (opaque) glEnable(GL_BLEND);
+}
+
+void BlurFilter::blitBackdropTo(GLuint targetFbo, uint32_t width, uint32_t height,
+                                const FloatRect* covered) {
     const GLuint srcTex = mDirectQuarterCapture ? mQuarterTargetA.texture : mMixTarget.texture;
     if (!mInitialized || srcTex == 0) {
         return;
@@ -574,7 +701,18 @@ void BlurFilter::blitBackdropTo(GLuint targetFbo, uint32_t width, uint32_t heigh
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, srcTex);
     glUniform1i(mBlitTexLoc, 0);
-    drawFullscreenQuad(mBlitPosLoc, mBlitUvLoc);
+    if (covered != nullptr && covered->right > covered->left) {
+        // Glass is about to hide the middle, so only the rest needs the sharp picture.
+        const float w = static_cast<float>(width), h = static_cast<float>(height);
+        glEnable(GL_SCISSOR_TEST);
+        drawScissored(0, 0, w, covered->top, mBlitPosLoc, mBlitUvLoc);
+        drawScissored(0, covered->bottom, w, h, mBlitPosLoc, mBlitUvLoc);
+        drawScissored(0, covered->top, covered->left, covered->bottom, mBlitPosLoc, mBlitUvLoc);
+        drawScissored(covered->right, covered->top, w, covered->bottom, mBlitPosLoc, mBlitUvLoc);
+        glDisable(GL_SCISSOR_TEST);
+    } else {
+        drawFullscreenQuad(mBlitPosLoc, mBlitUvLoc);
+    }
     glUseProgram(0);
     glBindTexture(GL_TEXTURE_2D, 0);
     glEnableVertexAttribArray(0);
@@ -582,15 +720,19 @@ void BlurFilter::blitBackdropTo(GLuint targetFbo, uint32_t width, uint32_t heigh
 
 void BlurFilter::compositeSingleRect(const FloatRect& rectPx, const float radiiPx[4],
                                      float blurAlpha, float radiusNorm,
-                                     bool drawSharpOutside) {
+                                     bool drawSharpOutside, const FloatRect* hole) {
     mCompositeProgram.useProgram();
 
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, mMixTarget.texture);
+    // An intermediate pass blends in place. Never bind its attachment as a sampler.
+    glBindTexture(GL_TEXTURE_2D, drawSharpOutside ? mMixTarget.texture : mQuarterTargetA.texture);
     glUniform1i(mCmpMixTexLoc, 0);
 
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, mQuarterTargetB.texture);
+    // Never sample an unblurred capture for a region.
+    const bool twoPassGlass = !drawSharpOutside &&
+            mConfig.refractionEnabled && mActiveQuality >= 1 && mEffectiveRadius > 64;
+    glBindTexture(GL_TEXTURE_2D, twoPassGlass ? mQuarterTargetA.texture : mQuarterTargetB.texture);
     glUniform1i(mCmpBlurTexLoc, 1);
 
     glUniform2f(mCmpResLoc, static_cast<float>(mDisplayWidth), static_cast<float>(mDisplayHeight));
@@ -599,11 +741,29 @@ void BlurFilter::compositeSingleRect(const FloatRect& rectPx, const float radiiP
     glUniform1f(mCmpAlphaLoc, std::clamp(blurAlpha, 0.0f, 1.0f));
     glUniform1f(mCmpModeLoc, drawSharpOutside ? 0.0f : 1.0f);
 
+    // A region narrower than the display is a control or a card, not a whole panel.
+    const bool tile = !drawSharpOutside && rectPx.right - rectPx.left < 0.97f * mDisplayWidth;
+    glUniform1f(mCmpTileLoc, tile ? 1.0f : 0.0f);
     const bool useGlassOptics = mConfig.refractionEnabled && mActiveQuality >= 1;
     glUniform1f(mCmpRefractLoc, useGlassOptics ? std::clamp(radiusNorm, 0.0f, 1.0f) : 0.0f);
-    glUniform1f(mCmpSatLoc, useGlassOptics ? (1.0f + 0.12f * std::clamp(radiusNorm, 0.0f, 1.0f)) : 1.0f);
+    glUniform1f(mCmpSatLoc, useGlassOptics ? (1.0f + kGlassChromaBoost * std::clamp(radiusNorm, 0.0f, 1.0f)) : 1.0f);
 
-    drawFullscreenQuad(mCmpPosLoc, mCmpUvLoc);
+    if (drawSharpOutside) {
+        drawFullscreenQuad(mCmpPosLoc, mCmpUvLoc);
+    } else {
+        // The offscreen projection maps clip.top to GL y=0. Limit each
+        // pass to its own pixels, including the one-pixel AA fringe.
+        const float x = std::floor(rectPx.left - 1), y = std::floor(rectPx.top - 1);
+        const float right = std::ceil(rectPx.right + 1), bottom = std::ceil(rectPx.bottom + 1);
+        if (hole == nullptr) {
+            drawScissored(x, y, right, bottom, mCmpPosLoc, mCmpUvLoc);
+        } else {
+            drawScissored(x, y, right, hole->top, mCmpPosLoc, mCmpUvLoc);
+            drawScissored(x, hole->bottom, right, bottom, mCmpPosLoc, mCmpUvLoc);
+            drawScissored(x, hole->top, hole->left, hole->bottom, mCmpPosLoc, mCmpUvLoc);
+            drawScissored(hole->right, hole->top, right, hole->bottom, mCmpPosLoc, mCmpUvLoc);
+        }
+    }
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -611,7 +771,7 @@ void BlurFilter::compositeSingleRect(const FloatRect& rectPx, const float radiiP
 }
 
 status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
-                            const LayerSettings& layer) {
+                            const LayerSettings& layer, bool last) {
     ATRACE_CALL();
     if (!mInitialized || mQuarterTargetB.texture == 0) {
         return INVALID_OPERATION;
@@ -620,11 +780,13 @@ status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
     const uint32_t outW = static_cast<uint32_t>(std::max(0, display.physicalDisplay.getWidth()));
     const uint32_t outH = static_cast<uint32_t>(std::max(0, display.physicalDisplay.getHeight()));
 
-    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    if (!last) ++mIntermediatePasses;
+    glBindFramebuffer(GL_FRAMEBUFFER, last ? targetFbo : mMixTarget.fbo);
     glViewport(0, 0, static_cast<GLsizei>(outW), static_cast<GLsizei>(outH));
     glDisable(GL_SCISSOR_TEST);
 
-    if (mDirectQuarterCapture && layer.backgroundBlurRadius > 0 && layer.blurRegions.empty()) {
+    mLastRegionCount = 0;
+    if (mDirectQuarterCapture) {
         glDisable(GL_BLEND);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -636,17 +798,10 @@ status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
         const float radiusNorm = std::clamp(static_cast<float>(layer.backgroundBlurRadius) / 48.0f,
                                             0.0f, 1.0f);
         const bool useGlassOptics = mConfig.refractionEnabled && mActiveQuality >= 1;
-        glUniform1f(mFastSatLoc, useGlassOptics ? (1.0f + 0.12f * radiusNorm) : 1.0f);
+        glUniform1f(mFastSatLoc, useGlassOptics ? (1.0f + kGlassChromaBoost * radiusNorm) : 1.0f);
         drawFullscreenQuad(mFastPosLoc, mFastUvLoc);
 
-        glUseProgram(0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glEnableVertexAttribArray(0);
-        return NO_ERROR;
-    }
-
-    if (mMixTarget.texture == 0) {
+    } else if (mMixTarget.texture == 0) {
         return INVALID_OPERATION;
     }
 
@@ -658,27 +813,57 @@ status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
                          std::max(p0.x, p1.x), std::max(p0.y, p1.y));
     };
 
+    // Corner radii are given in layer pixels. A mirrored or recorded display draws the layer
+    // at another size, so the corners have to follow the same scale as the rectangle.
+    const mat4 toDisplay = display.globalTransform * layer.geometry.positionTransform;
+    const float radiusScale = std::sqrt(std::abs(
+            toDisplay[0][0] * toDisplay[1][1] - toDisplay[1][0] * toDisplay[0][1]));
+
     const float layerAlpha = std::clamp(static_cast<float>(layer.alpha), 0.0f, 1.0f);
     const bool hasFullBlur = layer.backgroundBlurRadius > 0;
     const bool hasRegions = !layer.blurRegions.empty();
 
-    if (hasFullBlur) {
-        glDisable(GL_BLEND);
-        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+    if (!mDirectQuarterCapture && hasFullBlur) {
+        if (last) {
+            glDisable(GL_BLEND);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        } else {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
         const FloatRect boundsPx = transformRect(layer.geometry.boundaries);
-        const float r = std::max(0.0f, layer.geometry.roundedCornersRadius);
+        const float r = std::max(0.0f, layer.geometry.roundedCornersRadius) * radiusScale;
         const float radii[4] = {r, r, r, r};
         const float radiusNorm = std::clamp(static_cast<float>(layer.backgroundBlurRadius) / 48.0f,
                                             0.0f, 1.0f);
-        compositeSingleRect(boundsPx, radii, layerAlpha, radiusNorm, true);
-    } else {
-        blitBackdropTo(targetFbo, outW, outH);
+        if (!last) glEnable(GL_SCISSOR_TEST);
+        compositeSingleRect(boundsPx, radii, layerAlpha, radiusNorm, last, nullptr);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+    } else if (last && !hasFullBlur) {
+        FloatRect covered(0, 0, 0, 0);
+        for (const auto& region : layer.blurRegions) {
+            if (region.blurRadius == 0 || region.alpha * layerAlpha < 0.996f) continue;
+            const FloatRect px = transformRect(FloatRect(float(region.left), float(region.top),
+                                                         float(region.right), float(region.bottom)));
+            const float radii[4] = {region.cornerRadiusTL * radiusScale,
+                                    region.cornerRadiusTR * radiusScale,
+                                    region.cornerRadiusBR * radiusScale,
+                                    region.cornerRadiusBL * radiusScale};
+            const FloatRect in = flatInterior(px, radii);
+            if ((in.right - in.left) * (in.bottom - in.top) >
+                (covered.right - covered.left) * (covered.bottom - covered.top)) {
+                covered = in;
+            }
+        }
+        blitBackdropTo(targetFbo, outW, outH, &covered);
     }
 
     if (hasRegions) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_SCISSOR_TEST);
         for (const auto& region : layer.blurRegions) {
             if (region.blurRadius == 0 || region.alpha <= 0.0f) {
                 continue;
@@ -688,17 +873,21 @@ status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
                                       static_cast<float>(region.right),
                                       static_cast<float>(region.bottom));
             const FloatRect regionPx = transformRect(localRect);
+            if (!(regionPx.right > regionPx.left && regionPx.bottom > regionPx.top)) continue;
+            ++mLastRegionCount;
             const float radii[4] = {
-                region.cornerRadiusTL,
-                region.cornerRadiusTR,
-                region.cornerRadiusBR,
-                region.cornerRadiusBL,
+                region.cornerRadiusTL * radiusScale,
+                region.cornerRadiusTR * radiusScale,
+                region.cornerRadiusBR * radiusScale,
+                region.cornerRadiusBL * radiusScale,
             };
             const float radiusNorm = std::clamp(static_cast<float>(region.blurRadius) / 48.0f,
                                                 0.0f, 1.0f);
-            compositeSingleRect(regionPx, radii, region.alpha * layerAlpha, radiusNorm, false);
+            compositeRegion(regionPx, radii, region.alpha * layerAlpha, radiusNorm);
         }
+        glDisable(GL_SCISSOR_TEST);
         glDisable(GL_BLEND);
+        if (mLastRegionCount > 0) ++mRegionFrameCount;
     }
 
     glUseProgram(0);
@@ -713,6 +902,8 @@ void BlurFilter::dump(std::string& result) const {
     StringAppendF(&result, "  initialized=%d runtimeEnabled=%d quality=%d(active=%d) refraction=%d\n",
                   mInitialized ? 1 : 0, mConfig.enabled ? 1 : 0,
                   mConfig.quality, mActiveQuality, mConfig.refractionEnabled ? 1 : 0);
+    StringAppendF(&result, "  regionFrames=%" PRIu64 " lastBlurRegions=%zu radius=%u direct=%d intermediate=%" PRIu64 "\n",
+                  mRegionFrameCount, mLastRegionCount, mEffectiveRadius, mDirectQuarterCapture, mIntermediatePasses);
     StringAppendF(&result, "  targets=%ux%u(q=%ux%u,e=%ux%u) blurFrames=%" PRIu64
                            " degradedFrames=%" PRIu64 " avgBlurTimeMs=%.2f\n",
                   mDisplayWidth, mDisplayHeight,

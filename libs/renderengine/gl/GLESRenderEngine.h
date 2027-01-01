@@ -238,6 +238,24 @@ private:
     std::mutex mRenderingMutex;
 
     std::unique_ptr<Framebuffer> mDrawingBuffer;
+    // What the blur filter captured last. While only the glass above it moves, the capture and
+    // its blur are still right and a frame costs little more than the glass itself.
+    struct BackdropKey {
+        std::vector<LayerSettings> layers;
+        std::vector<uint64_t> bufferIds;
+        DisplaySettings display;
+        uint32_t radius = 0;
+        bool quarter = false;
+        nsecs_t usedAt = 0;
+    };
+    BackdropKey mBackdropKey;
+    bool isBackdropUnchanged(const DisplaySettings& display,
+                             const std::vector<LayerSettings>& layers, size_t count,
+                             uint32_t radius, bool quarter) const;
+    void rememberBackdrop(const DisplaySettings& display,
+                          const std::vector<LayerSettings>& layers, size_t count,
+                          uint32_t radius, bool quarter);
+
     std::unique_ptr<BlurFilter> mBlurFilter;
 
     class FlushTracer {
