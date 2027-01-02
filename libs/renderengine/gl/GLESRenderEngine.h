@@ -248,11 +248,12 @@ private:
         bool quarter = false;
         nsecs_t usedAt = 0;
     };
-    BackdropKey mBackdropKey;
-    bool isBackdropUnchanged(const DisplaySettings& display,
+    static constexpr size_t kBackdropSlots = 2;
+    BackdropKey mBackdropKeys[kBackdropSlots];
+    bool isBackdropUnchanged(size_t slot, const DisplaySettings& display,
                              const std::vector<LayerSettings>& layers, size_t count,
                              uint32_t radius, bool quarter) const;
-    void rememberBackdrop(const DisplaySettings& display,
+    void rememberBackdrop(size_t slot, const DisplaySettings& display,
                           const std::vector<LayerSettings>& layers, size_t count,
                           uint32_t radius, bool quarter);
 

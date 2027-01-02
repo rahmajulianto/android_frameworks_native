@@ -432,41 +432,95 @@ void BlurFilter::destroyRenderTarget(RenderTarget& rt) {
     rt.height = 0;
 }
 
+void BlurFilter::destroyTargetSet(TargetSet& ts) {
+    destroyRenderTarget(ts.mixTarget);
+    destroyRenderTarget(ts.quarterTargetA);
+    destroyRenderTarget(ts.eighthTarget);
+    destroyRenderTarget(ts.quarterTargetB);
+    ts.displayWidth = 0;
+    ts.displayHeight = 0;
+    ts.lastUsedSeq = 0;
+}
+
 void BlurFilter::destroyAllRenderTargets() {
-    destroyRenderTarget(mMixTarget);
-    destroyRenderTarget(mQuarterTargetA);
-    destroyRenderTarget(mEighthTarget);
-    destroyRenderTarget(mQuarterTargetB);
-    mDisplayWidth = 0;
-    mDisplayHeight = 0;
+    for (size_t i = 0; i < kTargetSlots; ++i) {
+        destroyTargetSet(mTargetSets[i]);
+    }
+    mActiveSlot = 0;
+}
+
+int BlurFilter::findTargetSlot(uint32_t width, uint32_t height) const {
+    if (width == 0 || height == 0) return -1;
+    for (size_t i = 0; i < kTargetSlots; ++i) {
+        const TargetSet& ts = mTargetSets[i];
+        if (ts.displayWidth == width && ts.displayHeight == height &&
+            ts.quarterTargetA.fbo != 0 && ts.eighthTarget.fbo != 0 && ts.quarterTargetB.fbo != 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+bool BlurFilter::activateSlot(size_t slot, uint32_t radius, bool directQuarterCapture) {
+    if (!mInitialized || slot >= kTargetSlots) return false;
+    TargetSet& ts = mTargetSets[slot];
+    if (ts.quarterTargetB.texture == 0 || (!directQuarterCapture && ts.mixTarget.texture == 0)) {
+        return false;
+    }
+    mActiveSlot = slot;
+    ts.lastUsedSeq = ++mSlotSeq;
+    uint32_t cap = mConfig.maxRadiusOverride > 0
+            ? static_cast<uint32_t>(mConfig.maxRadiusOverride)
+            : kMaxBlurRadius;
+    mRequestedRadius = std::min(radius, cap);
+    mEffectiveRadius = mRequestedRadius;
+    mDirectQuarterCapture = directQuarterCapture;
+    return true;
 }
 
 bool BlurFilter::ensureRenderTargets(uint32_t width, uint32_t height, bool needMixTarget) {
     if (width == 0 || height == 0) {
         return false;
     }
-    if (mDisplayWidth != width || mDisplayHeight != height ||
-        mQuarterTargetA.fbo == 0 || mEighthTarget.fbo == 0 || mQuarterTargetB.fbo == 0) {
-        destroyAllRenderTargets();
+    int slot = findTargetSlot(width, height);
+    if (slot < 0) {
+        size_t chosen = 0;
+        for (size_t i = 0; i < kTargetSlots; ++i) {
+            if (mTargetSets[i].displayWidth == 0) {
+                chosen = i;
+                break;
+            }
+            if (mTargetSets[i].lastUsedSeq < mTargetSets[chosen].lastUsedSeq) {
+                chosen = i;
+            }
+        }
+        TargetSet& ts = mTargetSets[chosen];
+        destroyTargetSet(ts);
+        ++mTargetReallocCount;
 
         const uint32_t quarterW = std::max<uint32_t>(1, width / 4);
         const uint32_t quarterH = std::max<uint32_t>(1, height / 4);
         const uint32_t eighthW = std::max<uint32_t>(1, width / 8);
         const uint32_t eighthH = std::max<uint32_t>(1, height / 8);
 
-        if (!allocateTarget(mQuarterTargetA, quarterW, quarterH) ||
-            !allocateTarget(mEighthTarget, eighthW, eighthH) ||
-            !allocateTarget(mQuarterTargetB, quarterW, quarterH)) {
-            destroyAllRenderTargets();
+        if (!allocateTarget(ts.quarterTargetA, quarterW, quarterH) ||
+            !allocateTarget(ts.eighthTarget, eighthW, eighthH) ||
+            !allocateTarget(ts.quarterTargetB, quarterW, quarterH)) {
+            destroyTargetSet(ts);
             return false;
         }
-        mDisplayWidth = width;
-        mDisplayHeight = height;
+        ts.displayWidth = width;
+        ts.displayHeight = height;
+        slot = static_cast<int>(chosen);
     }
 
-    if (needMixTarget && mMixTarget.fbo == 0) {
-        if (!allocateTarget(mMixTarget, width, height)) {
-            destroyRenderTarget(mMixTarget);
+    mActiveSlot = static_cast<size_t>(slot);
+    TargetSet& ts = mTargetSets[mActiveSlot];
+    ts.lastUsedSeq = ++mSlotSeq;
+
+    if (needMixTarget && ts.mixTarget.fbo == 0) {
+        if (!allocateTarget(ts.mixTarget, width, height)) {
+            destroyRenderTarget(ts.mixTarget);
             return false;
         }
     }
@@ -515,7 +569,7 @@ status_t BlurFilter::setAsDrawTarget(const DisplaySettings& display, uint32_t ra
     mEffectiveRadius = mRequestedRadius;
     mDirectQuarterCapture = directQuarterCapture;
 
-    const RenderTarget& target = mDirectQuarterCapture ? mQuarterTargetA : mMixTarget;
+    const RenderTarget& target = mDirectQuarterCapture ? mTargetSets[mActiveSlot].quarterTargetA : mTargetSets[mActiveSlot].mixTarget;
     glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, static_cast<GLsizei>(target.width), static_cast<GLsizei>(target.height));
@@ -527,7 +581,7 @@ status_t BlurFilter::setAsDrawTarget(const DisplaySettings& display, uint32_t ra
 status_t BlurFilter::prepare(uint32_t radius) {
     mEffectiveRadius = std::min(mRequestedRadius, radius);
     ATRACE_CALL();
-    if (!mInitialized || mQuarterTargetA.fbo == 0 || mEffectiveRadius == 0) {
+    if (!mInitialized || mTargetSets[mActiveSlot].quarterTargetA.fbo == 0 || mEffectiveRadius == 0) {
         return NO_ERROR;
     }
 
@@ -541,81 +595,81 @@ status_t BlurFilter::prepare(uint32_t radius) {
     const float radiusF = static_cast<float>(mEffectiveRadius);
     const float stepScale = std::clamp(radiusF / 16.0f, 0.25f, 3.0f);
 
-    if (!mDirectQuarterCapture && mMixTarget.texture != 0) {
-        glBindFramebuffer(GL_FRAMEBUFFER, mQuarterTargetA.fbo);
-        glViewport(0, 0, static_cast<GLsizei>(mQuarterTargetA.width),
-                   static_cast<GLsizei>(mQuarterTargetA.height));
+    if (!mDirectQuarterCapture && mTargetSets[mActiveSlot].mixTarget.texture != 0) {
+        glBindFramebuffer(GL_FRAMEBUFFER, mTargetSets[mActiveSlot].quarterTargetA.fbo);
+        glViewport(0, 0, static_cast<GLsizei>(mTargetSets[mActiveSlot].quarterTargetA.width),
+                   static_cast<GLsizei>(mTargetSets[mActiveSlot].quarterTargetA.height));
         glClear(GL_COLOR_BUFFER_BIT);
         mDownsample4Program.useProgram();
-        glBindTexture(GL_TEXTURE_2D, mMixTarget.texture);
+        glBindTexture(GL_TEXTURE_2D, mTargetSets[mActiveSlot].mixTarget.texture);
         glUniform1i(mDs4TexLoc, 0);
         glUniform2f(mDs4TexelLoc,
-                    (2.0f / static_cast<float>(mMixTarget.width)) * std::min(stepScale, 1.5f),
-                    (2.0f / static_cast<float>(mMixTarget.height)) * std::min(stepScale, 1.5f));
+                    (2.0f / static_cast<float>(mTargetSets[mActiveSlot].mixTarget.width)) * std::min(stepScale, 1.5f),
+                    (2.0f / static_cast<float>(mTargetSets[mActiveSlot].mixTarget.height)) * std::min(stepScale, 1.5f));
         drawFullscreenQuad(mDs4PosLoc, mDs4UvLoc);
     }
 
     // Pass 1: 1/4x -> 1/8x (5-tap weighted diamond downsample)
-    glBindFramebuffer(GL_FRAMEBUFFER, mEighthTarget.fbo);
-    glViewport(0, 0, static_cast<GLsizei>(mEighthTarget.width),
-               static_cast<GLsizei>(mEighthTarget.height));
+    glBindFramebuffer(GL_FRAMEBUFFER, mTargetSets[mActiveSlot].eighthTarget.fbo);
+    glViewport(0, 0, static_cast<GLsizei>(mTargetSets[mActiveSlot].eighthTarget.width),
+               static_cast<GLsizei>(mTargetSets[mActiveSlot].eighthTarget.height));
     glClear(GL_COLOR_BUFFER_BIT);
     mDownsample5Program.useProgram();
-    glBindTexture(GL_TEXTURE_2D, mQuarterTargetA.texture);
+    glBindTexture(GL_TEXTURE_2D, mTargetSets[mActiveSlot].quarterTargetA.texture);
     glUniform1i(mDs5TexLoc, 0);
     glUniform2f(mDs5TexelLoc,
-                (1.5f / static_cast<float>(mQuarterTargetA.width)) * std::min(stepScale, 2.0f),
-                (1.5f / static_cast<float>(mQuarterTargetA.height)) * std::min(stepScale, 2.0f));
+                (1.5f / static_cast<float>(mTargetSets[mActiveSlot].quarterTargetA.width)) * std::min(stepScale, 2.0f),
+                (1.5f / static_cast<float>(mTargetSets[mActiveSlot].quarterTargetA.height)) * std::min(stepScale, 2.0f));
     drawFullscreenQuad(mDs5PosLoc, mDs5UvLoc);
 
     // Keep the first, gentler blur for glass. Quarter A is no longer
     // sampled after downsampling. Only the final, wider pass writes B.
     if ((mActiveQuality >= 2 && mEffectiveRadius > 32) ||
         (mActiveQuality >= 1 && mEffectiveRadius > 64)) {
-        glBindFramebuffer(GL_FRAMEBUFFER, mQuarterTargetA.fbo);
-        glViewport(0, 0, static_cast<GLsizei>(mQuarterTargetA.width),
-                   static_cast<GLsizei>(mQuarterTargetA.height));
+        glBindFramebuffer(GL_FRAMEBUFFER, mTargetSets[mActiveSlot].quarterTargetA.fbo);
+        glViewport(0, 0, static_cast<GLsizei>(mTargetSets[mActiveSlot].quarterTargetA.width),
+                   static_cast<GLsizei>(mTargetSets[mActiveSlot].quarterTargetA.height));
         glClear(GL_COLOR_BUFFER_BIT);
         mHeptagonUpProgram.useProgram();
-        glBindTexture(GL_TEXTURE_2D, mEighthTarget.texture);
+        glBindTexture(GL_TEXTURE_2D, mTargetSets[mActiveSlot].eighthTarget.texture);
         glUniform1i(mHepTexLoc, 0);
-        glUniform2f(mHepTexelLoc, 1.0f / static_cast<float>(mEighthTarget.width),
-                    1.0f / static_cast<float>(mEighthTarget.height));
+        glUniform2f(mHepTexelLoc, 1.0f / static_cast<float>(mTargetSets[mActiveSlot].eighthTarget.width),
+                    1.0f / static_cast<float>(mTargetSets[mActiveSlot].eighthTarget.height));
         glUniform1f(mHepOffsetLoc, stepScale * 0.75f);
         drawFullscreenQuad(mHepPosLoc, mHepUvLoc);
 
-        glBindFramebuffer(GL_FRAMEBUFFER, mEighthTarget.fbo);
-        glViewport(0, 0, static_cast<GLsizei>(mEighthTarget.width),
-                   static_cast<GLsizei>(mEighthTarget.height));
+        glBindFramebuffer(GL_FRAMEBUFFER, mTargetSets[mActiveSlot].eighthTarget.fbo);
+        glViewport(0, 0, static_cast<GLsizei>(mTargetSets[mActiveSlot].eighthTarget.width),
+                   static_cast<GLsizei>(mTargetSets[mActiveSlot].eighthTarget.height));
         glClear(GL_COLOR_BUFFER_BIT);
         mDownsample4Program.useProgram();
-        glBindTexture(GL_TEXTURE_2D, mQuarterTargetA.texture);
+        glBindTexture(GL_TEXTURE_2D, mTargetSets[mActiveSlot].quarterTargetA.texture);
         glUniform1i(mDs4TexLoc, 0);
         glUniform2f(mDs4TexelLoc,
-                    (1.5f / static_cast<float>(mQuarterTargetA.width)) * stepScale,
-                    (1.5f / static_cast<float>(mQuarterTargetA.height)) * stepScale);
+                    (1.5f / static_cast<float>(mTargetSets[mActiveSlot].quarterTargetA.width)) * stepScale,
+                    (1.5f / static_cast<float>(mTargetSets[mActiveSlot].quarterTargetA.height)) * stepScale);
         drawFullscreenQuad(mDs4PosLoc, mDs4UvLoc);
     }
 
     // Pass 2: 1/8x -> 1/4x (8-tap unit regular heptagon upsample)
-    glBindFramebuffer(GL_FRAMEBUFFER, mQuarterTargetB.fbo);
-    glViewport(0, 0, static_cast<GLsizei>(mQuarterTargetB.width),
-               static_cast<GLsizei>(mQuarterTargetB.height));
+    glBindFramebuffer(GL_FRAMEBUFFER, mTargetSets[mActiveSlot].quarterTargetB.fbo);
+    glViewport(0, 0, static_cast<GLsizei>(mTargetSets[mActiveSlot].quarterTargetB.width),
+               static_cast<GLsizei>(mTargetSets[mActiveSlot].quarterTargetB.height));
     glClear(GL_COLOR_BUFFER_BIT);
     if (mActiveQuality == 0) {
         mDownsample5Program.useProgram();
-        glBindTexture(GL_TEXTURE_2D, mEighthTarget.texture);
+        glBindTexture(GL_TEXTURE_2D, mTargetSets[mActiveSlot].eighthTarget.texture);
         glUniform1i(mDs5TexLoc, 0);
         glUniform2f(mDs5TexelLoc,
-                    (1.25f / static_cast<float>(mEighthTarget.width)) * stepScale,
-                    (1.25f / static_cast<float>(mEighthTarget.height)) * stepScale);
+                    (1.25f / static_cast<float>(mTargetSets[mActiveSlot].eighthTarget.width)) * stepScale,
+                    (1.25f / static_cast<float>(mTargetSets[mActiveSlot].eighthTarget.height)) * stepScale);
         drawFullscreenQuad(mDs5PosLoc, mDs5UvLoc);
     } else {
         mHeptagonUpProgram.useProgram();
-        glBindTexture(GL_TEXTURE_2D, mEighthTarget.texture);
+        glBindTexture(GL_TEXTURE_2D, mTargetSets[mActiveSlot].eighthTarget.texture);
         glUniform1i(mHepTexLoc, 0);
-        glUniform2f(mHepTexelLoc, 1.0f / static_cast<float>(mEighthTarget.width),
-                    1.0f / static_cast<float>(mEighthTarget.height));
+        glUniform2f(mHepTexelLoc, 1.0f / static_cast<float>(mTargetSets[mActiveSlot].eighthTarget.width),
+                    1.0f / static_cast<float>(mTargetSets[mActiveSlot].eighthTarget.height));
         glUniform1f(mHepOffsetLoc, stepScale * 1.10f);
         drawFullscreenQuad(mHepPosLoc, mHepUvLoc);
     }
@@ -633,18 +687,18 @@ status_t BlurFilter::prepare(uint32_t radius) {
 FloatRect BlurFilter::flatInterior(const FloatRect& rectPx, const float radiiPx[4]) const {
     const float w = rectPx.right - rectPx.left, h = rectPx.bottom - rectPx.top;
     if (!mConfig.refractionEnabled || mActiveQuality < 1 || w <= 0.0f || h <= 0.0f) return FloatRect(0, 0, 0, 0);
-    const float dp = std::clamp(static_cast<float>(std::min(mDisplayWidth, mDisplayHeight)) / 411.0f,
+    const float dp = std::clamp(static_cast<float>(std::min(mTargetSets[mActiveSlot].displayWidth, mTargetSets[mActiveSlot].displayHeight)) / 411.0f,
                                 1.0f, 4.0f);
     const float half = std::min(w, h) * 0.5f;
-    const bool tile = w < 0.97f * mDisplayWidth;
+    const bool tile = w < 0.97f * mTargetSets[mActiveSlot].displayWidth;
     const float band = tile ? std::max(std::min(18.0f * dp, half * 0.62f), 10.0f * dp) : 12.0f * dp;
     const float r = std::min(half, *std::max_element(radiiPx, radiiPx + 4));
     // Inside this inset even the corners are deeper than the band the lens works in.
     const float inset = std::ceil(std::max(band, r - (r - band) * 0.7071f)) + 1.0f;
     const FloatRect in(std::max(0.0f, std::ceil(rectPx.left + inset)),
                        std::max(0.0f, std::ceil(rectPx.top + inset)),
-                       std::min(float(mDisplayWidth), std::floor(rectPx.right - inset)),
-                       std::min(float(mDisplayHeight), std::floor(rectPx.bottom - inset)));
+                       std::min(float(mTargetSets[mActiveSlot].displayWidth), std::floor(rectPx.right - inset)),
+                       std::min(float(mTargetSets[mActiveSlot].displayHeight), std::floor(rectPx.bottom - inset)));
     if (in.right - in.left < 16.0f || in.bottom - in.top < 16.0f) return FloatRect(0, 0, 0, 0);
     return in;
 }
@@ -653,8 +707,8 @@ void BlurFilter::drawScissored(float l, float t, float r, float b, GLint posLoc,
                                GLint uvLoc) const {
     l = std::max(l, 0.0f);
     t = std::max(t, 0.0f);
-    r = std::min(r, float(mDisplayWidth));
-    b = std::min(b, float(mDisplayHeight));
+    r = std::min(r, float(mTargetSets[mActiveSlot].displayWidth));
+    b = std::min(b, float(mTargetSets[mActiveSlot].displayHeight));
     if (!(r > l && b > t)) return;
     glScissor(GLint(l), GLint(t), GLsizei(r - l), GLsizei(b - t));
     drawFullscreenQuad(posLoc, uvLoc);
@@ -675,19 +729,19 @@ void BlurFilter::compositeRegion(const FloatRect& rectPx, const float radiiPx[4]
     mInteriorProgram.useProgram();
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,
-                  mEffectiveRadius > 64 ? mQuarterTargetA.texture : mQuarterTargetB.texture);
+                  mEffectiveRadius > 64 ? mTargetSets[mActiveSlot].quarterTargetA.texture : mTargetSets[mActiveSlot].quarterTargetB.texture);
     glUniform1i(mInTexLoc, 0);
     const float span = 0.52f * std::max(1.0f, rectPx.bottom - rectPx.top);
-    glUniform2f(mInTopLoc, 1.0f + rectPx.top / span, static_cast<float>(mDisplayHeight) / span);
+    glUniform2f(mInTopLoc, 1.0f + rectPx.top / span, static_cast<float>(mTargetSets[mActiveSlot].displayHeight) / span);
     glUniform2f(mInParamLoc, opaque ? 1.0f : alpha,
-                rectPx.right - rectPx.left < 0.97f * mDisplayWidth ? 1.0f : 0.0f);
+                rectPx.right - rectPx.left < 0.97f * mTargetSets[mActiveSlot].displayWidth ? 1.0f : 0.0f);
     drawScissored(in.left, in.top, in.right, in.bottom, mInPosLoc, mInUvLoc);
     if (opaque) glEnable(GL_BLEND);
 }
 
 void BlurFilter::blitBackdropTo(GLuint targetFbo, uint32_t width, uint32_t height,
                                 const FloatRect* covered) {
-    const GLuint srcTex = mDirectQuarterCapture ? mQuarterTargetA.texture : mMixTarget.texture;
+    const GLuint srcTex = mDirectQuarterCapture ? mTargetSets[mActiveSlot].quarterTargetA.texture : mTargetSets[mActiveSlot].mixTarget.texture;
     if (!mInitialized || srcTex == 0) {
         return;
     }
@@ -725,24 +779,24 @@ void BlurFilter::compositeSingleRect(const FloatRect& rectPx, const float radiiP
 
     glActiveTexture(GL_TEXTURE0);
     // An intermediate pass blends in place. Never bind its attachment as a sampler.
-    glBindTexture(GL_TEXTURE_2D, drawSharpOutside ? mMixTarget.texture : mQuarterTargetA.texture);
+    glBindTexture(GL_TEXTURE_2D, drawSharpOutside ? mTargetSets[mActiveSlot].mixTarget.texture : mTargetSets[mActiveSlot].quarterTargetA.texture);
     glUniform1i(mCmpMixTexLoc, 0);
 
     glActiveTexture(GL_TEXTURE1);
     // Never sample an unblurred capture for a region.
     const bool twoPassGlass = !drawSharpOutside &&
             mConfig.refractionEnabled && mActiveQuality >= 1 && mEffectiveRadius > 64;
-    glBindTexture(GL_TEXTURE_2D, twoPassGlass ? mQuarterTargetA.texture : mQuarterTargetB.texture);
+    glBindTexture(GL_TEXTURE_2D, twoPassGlass ? mTargetSets[mActiveSlot].quarterTargetA.texture : mTargetSets[mActiveSlot].quarterTargetB.texture);
     glUniform1i(mCmpBlurTexLoc, 1);
 
-    glUniform2f(mCmpResLoc, static_cast<float>(mDisplayWidth), static_cast<float>(mDisplayHeight));
+    glUniform2f(mCmpResLoc, static_cast<float>(mTargetSets[mActiveSlot].displayWidth), static_cast<float>(mTargetSets[mActiveSlot].displayHeight));
     glUniform4f(mCmpRectLoc, rectPx.left, rectPx.top, rectPx.right, rectPx.bottom);
     glUniform4f(mCmpRadiiLoc, radiiPx[0], radiiPx[1], radiiPx[2], radiiPx[3]);
     glUniform1f(mCmpAlphaLoc, std::clamp(blurAlpha, 0.0f, 1.0f));
     glUniform1f(mCmpModeLoc, drawSharpOutside ? 0.0f : 1.0f);
 
     // A region narrower than the display is a control or a card, not a whole panel.
-    const bool tile = !drawSharpOutside && rectPx.right - rectPx.left < 0.97f * mDisplayWidth;
+    const bool tile = !drawSharpOutside && rectPx.right - rectPx.left < 0.97f * mTargetSets[mActiveSlot].displayWidth;
     glUniform1f(mCmpTileLoc, tile ? 1.0f : 0.0f);
     const bool useGlassOptics = mConfig.refractionEnabled && mActiveQuality >= 1;
     glUniform1f(mCmpRefractLoc, useGlassOptics ? std::clamp(radiusNorm, 0.0f, 1.0f) : 0.0f);
@@ -773,7 +827,7 @@ void BlurFilter::compositeSingleRect(const FloatRect& rectPx, const float radiiP
 status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
                             const LayerSettings& layer, bool last) {
     ATRACE_CALL();
-    if (!mInitialized || mQuarterTargetB.texture == 0) {
+    if (!mInitialized || mTargetSets[mActiveSlot].quarterTargetB.texture == 0) {
         return INVALID_OPERATION;
     }
 
@@ -781,7 +835,7 @@ status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
     const uint32_t outH = static_cast<uint32_t>(std::max(0, display.physicalDisplay.getHeight()));
 
     if (!last) ++mIntermediatePasses;
-    glBindFramebuffer(GL_FRAMEBUFFER, last ? targetFbo : mMixTarget.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, last ? targetFbo : mTargetSets[mActiveSlot].mixTarget.fbo);
     glViewport(0, 0, static_cast<GLsizei>(outW), static_cast<GLsizei>(outH));
     glDisable(GL_SCISSOR_TEST);
 
@@ -793,7 +847,7 @@ status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
 
         mFastCompositeProgram.useProgram();
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, mQuarterTargetB.texture);
+        glBindTexture(GL_TEXTURE_2D, mTargetSets[mActiveSlot].quarterTargetB.texture);
         glUniform1i(mFastBlurTexLoc, 0);
         const float radiusNorm = std::clamp(static_cast<float>(layer.backgroundBlurRadius) / 48.0f,
                                             0.0f, 1.0f);
@@ -801,7 +855,7 @@ status_t BlurFilter::render(GLuint targetFbo, const DisplaySettings& display,
         glUniform1f(mFastSatLoc, useGlassOptics ? (1.0f + kGlassChromaBoost * radiusNorm) : 1.0f);
         drawFullscreenQuad(mFastPosLoc, mFastUvLoc);
 
-    } else if (mMixTarget.texture == 0) {
+    } else if (mTargetSets[mActiveSlot].mixTarget.texture == 0) {
         return INVALID_OPERATION;
     }
 
@@ -904,12 +958,12 @@ void BlurFilter::dump(std::string& result) const {
                   mConfig.quality, mActiveQuality, mConfig.refractionEnabled ? 1 : 0);
     StringAppendF(&result, "  regionFrames=%" PRIu64 " lastBlurRegions=%zu radius=%u direct=%d intermediate=%" PRIu64 "\n",
                   mRegionFrameCount, mLastRegionCount, mEffectiveRadius, mDirectQuarterCapture, mIntermediatePasses);
-    StringAppendF(&result, "  targets=%ux%u(q=%ux%u,e=%ux%u) blurFrames=%" PRIu64
+    StringAppendF(&result, "  targets=%ux%u(q=%ux%u,e=%ux%u) reallocs=%" PRIu64 " blurFrames=%" PRIu64
                            " degradedFrames=%" PRIu64 " avgBlurTimeMs=%.2f\n",
-                  mDisplayWidth, mDisplayHeight,
-                  mQuarterTargetA.width, mQuarterTargetA.height,
-                  mEighthTarget.width, mEighthTarget.height,
-                  mBlurFrameCount, mDegradedFrameCount, mAvgBlurTimeMs);
+                  mTargetSets[mActiveSlot].displayWidth, mTargetSets[mActiveSlot].displayHeight,
+                  mTargetSets[mActiveSlot].quarterTargetA.width, mTargetSets[mActiveSlot].quarterTargetA.height,
+                  mTargetSets[mActiveSlot].eighthTarget.width, mTargetSets[mActiveSlot].eighthTarget.height,
+                  mTargetReallocCount, mBlurFrameCount, mDegradedFrameCount, mAvgBlurTimeMs);
 }
 
 } // namespace gl

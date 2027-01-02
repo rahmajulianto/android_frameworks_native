@@ -41,6 +41,7 @@ namespace gl {
 class BlurFilter {
 public:
     static constexpr uint32_t kMaxBlurRadius = 150;
+    static constexpr size_t kTargetSlots = 2;
 
     BlurFilter();
     ~BlurFilter();
@@ -51,15 +52,21 @@ public:
     bool isReady() const { return mInitialized; }
     bool isRuntimeEnabled();
 
+    int findTargetSlot(uint32_t width, uint32_t height) const;
+    size_t getActiveSlot() const { return mActiveSlot; }
+    bool activateSlot(size_t slot, uint32_t radius, bool directQuarterCapture);
+
     status_t setAsDrawTarget(const DisplaySettings& display, uint32_t radius,
                              bool directQuarterCapture = false);
 
     uint32_t getCaptureWidth() const {
-        return mDirectQuarterCapture ? mQuarterTargetA.width : mMixTarget.width;
+        const TargetSet& ts = mTargetSets[mActiveSlot];
+        return mDirectQuarterCapture ? ts.quarterTargetA.width : ts.mixTarget.width;
     }
 
     uint32_t getCaptureHeight() const {
-        return mDirectQuarterCapture ? mQuarterTargetA.height : mMixTarget.height;
+        const TargetSet& ts = mTargetSets[mActiveSlot];
+        return mDirectQuarterCapture ? ts.quarterTargetA.height : ts.mixTarget.height;
     }
 
     bool isDirectQuarterCapture() const { return mDirectQuarterCapture; }
@@ -79,6 +86,16 @@ private:
         uint32_t height = 0;
     };
 
+    struct TargetSet {
+        uint32_t displayWidth = 0;
+        uint32_t displayHeight = 0;
+        RenderTarget mixTarget;
+        RenderTarget quarterTargetA;
+        RenderTarget eighthTarget;
+        RenderTarget quarterTargetB;
+        uint64_t lastUsedSeq = 0;
+    };
+
     struct RuntimeConfig {
         bool enabled = false;
         int quality = 1;
@@ -90,6 +107,7 @@ private:
     bool ensureRenderTargets(uint32_t width, uint32_t height, bool needMixTarget);
     bool allocateTarget(RenderTarget& rt, uint32_t w, uint32_t h);
     void destroyRenderTarget(RenderTarget& rt);
+    void destroyTargetSet(TargetSet& ts);
     void destroyAllRenderTargets();
     void refreshRuntimeConfigIfNeeded();
     void drawFullscreenQuad(GLint posLoc, GLint uvLoc) const;
@@ -104,17 +122,15 @@ private:
 
     bool mInitialized = false;
     bool mDirectQuarterCapture = false;
-    uint32_t mDisplayWidth = 0;
-    uint32_t mDisplayHeight = 0;
     uint32_t mRequestedRadius = 0;
     uint32_t mEffectiveRadius = 0;
 
     GLuint mQuadVbo = 0;
 
-    RenderTarget mMixTarget;
-    RenderTarget mQuarterTargetA;
-    RenderTarget mEighthTarget;
-    RenderTarget mQuarterTargetB;
+    TargetSet mTargetSets[kTargetSlots];
+    size_t mActiveSlot = 0;
+    uint64_t mSlotSeq = 0;
+    uint64_t mTargetReallocCount = 0;
 
     GenericProgram mDownsample4Program;
     GenericProgram mDownsample5Program;

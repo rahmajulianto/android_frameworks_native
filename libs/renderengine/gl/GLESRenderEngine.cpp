@@ -892,12 +892,13 @@ bool GLESRenderEngine::supportsProtectedContent() const {
 }
 
 // Long enough for the slowest panel animation frame, too short for a buffer to come round again.
-static constexpr nsecs_t kBackdropMaxAge = 100000000LL;
+static constexpr nsecs_t kBackdropMaxAge = 350000000LL;
 
-bool GLESRenderEngine::isBackdropUnchanged(const DisplaySettings& display,
+bool GLESRenderEngine::isBackdropUnchanged(size_t slot, const DisplaySettings& display,
                                            const std::vector<LayerSettings>& layers, size_t count,
                                            uint32_t radius, bool quarter) const {
-    const BackdropKey& k = mBackdropKey;
+    if (slot >= kBackdropSlots) return false;
+    const BackdropKey& k = mBackdropKeys[slot];
     if (k.usedAt == 0 || systemTime() - k.usedAt > kBackdropMaxAge || k.radius != radius ||
         k.quarter != quarter || k.layers.size() != count) {
         return false;
@@ -937,10 +938,11 @@ bool GLESRenderEngine::isBackdropUnchanged(const DisplaySettings& display,
     return true;
 }
 
-void GLESRenderEngine::rememberBackdrop(const DisplaySettings& display,
+void GLESRenderEngine::rememberBackdrop(size_t slot, const DisplaySettings& display,
                                         const std::vector<LayerSettings>& layers, size_t count,
                                         uint32_t radius, bool quarter) {
-    BackdropKey& k = mBackdropKey;
+    if (slot >= kBackdropSlots) return;
+    BackdropKey& k = mBackdropKeys[slot];
     k.layers.assign(layers.begin(), layers.begin() + static_cast<std::ptrdiff_t>(count));
     k.bufferIds.clear();
     for (LayerSettings& l : k.layers) {
@@ -1100,20 +1102,29 @@ status_t GLESRenderEngine::drawLayers(const DisplaySettings& display,
     bool backdropReused = false;
     if (lastBlurLayerIdx >= 0 && maxBlurRadius > 0) {
         const size_t below = static_cast<size_t>(lastBlurLayerIdx);
-        if (blurLayerCount == 1 &&
-            isBackdropUnchanged(display, layers, below, maxBlurRadius, directQuarterBlur)) {
+        const uint32_t dispW = static_cast<uint32_t>(std::max(0, display.physicalDisplay.getWidth()));
+        const uint32_t dispH = static_cast<uint32_t>(std::max(0, display.physicalDisplay.getHeight()));
+        const int existingSlot = mBlurFilter->findTargetSlot(dispW, dispH);
+        if (blurLayerCount == 1 && existingSlot >= 0 &&
+            isBackdropUnchanged(static_cast<size_t>(existingSlot), display, layers, below,
+                                maxBlurRadius, directQuarterBlur) &&
+            mBlurFilter->activateSlot(static_cast<size_t>(existingSlot), maxBlurRadius,
+                                      directQuarterBlur)) {
             blurCaptureActive = true;
             backdropReused = true;
-            mBackdropKey.usedAt = systemTime();
+            mBackdropKeys[existingSlot].usedAt = systemTime();
         } else if (mBlurFilter->setAsDrawTarget(display, maxBlurRadius, directQuarterBlur) == NO_ERROR) {
             blurCaptureActive = true;
+            const size_t slot = mBlurFilter->getActiveSlot();
             if (blurLayerCount == 1) {
-                rememberBackdrop(display, layers, below, maxBlurRadius, directQuarterBlur);
-            } else {
-                mBackdropKey.usedAt = 0;
+                rememberBackdrop(slot, display, layers, below, maxBlurRadius, directQuarterBlur);
+            } else if (slot < kBackdropSlots) {
+                mBackdropKeys[slot].usedAt = 0;
             }
         } else {
-            mBackdropKey.usedAt = 0;
+            for (size_t i = 0; i < kBackdropSlots; ++i) {
+                mBackdropKeys[i].usedAt = 0;
+            }
         }
     }
 
